@@ -1,22 +1,15 @@
 .include "src/config/config.inc"
 
-.define MSU1_SEEK_TIMEOUT $2000
-.define MSU1_MAX_TILE_TRANSFER_LENGTH $1800
-.define MSU1_CHUNK_DIFFERENCE $380
-.define MSU1_FRAME_CYCLE_COUNT $ff
+; Poll counts, independent of NMI (which may be disabled while seeking).
+.define MSU1_SEEK_TIMEOUT $ffff
+.define MSU1_DRAIN_TIMEOUT $2000 ; DATA_BUSY can start high until the first seek
+.define MSU1_FRAME_RETRIES 8
+.define MSU1_MAX_TILE_TRANSFER_LENGTH $2000
 .define MSU1_VIDEOMODE_THRESHOLD $0400
-.define MSU1_NEXT_VIDEO_DELAY 1 ;make sure msu1 dma transfers are flushed before seeking to new video. increasing this above 1 creates frame number to go apeshit, wtf???
-
-;quick hack, this should be defined in video handler, not msu interface
-.define VRAM_TILEMAP	0
-.define VRAM_TILEMAP.LENGTH	$800
-.define VRAM_TILES	$2000
-.define CGRAM_PALETTE	0
-
-.define V_SCROLL    224
-
-
-
+; Fractional refreshes after two transfer slots. The file FPS field rounds
+; 24000/1001 to 24. Use round((refreshHz * 1001 / 24000 - 2) * 65536).
+.define MSU1_PHASE_NTSC 33202 ; 60.09881 Hz
+.define MSU1_PHASE_PAL   5617 ; 50.00698 Hz
 
 .struct MSU1_FILE
   ID	ds 6
@@ -34,26 +27,21 @@
   POINTER ds 4
 .endst
 
-.struct MSU1_FRAME
-  ID dw
-  TILEMAPSIZE	dw
-  TILESIZE dw
-  FRAMEDATA ds 0
-.endst
-
 .define MSU1_FILE.TITLE.LEN 21
 
-.define MSU1.FRAMEBUFFER.COUNT 2
 .define MSU1.FRAMEBUFFER.TILESIZE MSU1_MAX_TILE_TRANSFER_LENGTH * 2
 .define MSU1.FRAMEBUFFER.PALETTESIZE $80 * 2
 
 .struct msu1Struct
-  tmp ds 8
+  tmp ds 4            ; shared by pointer arithmetic and frame header reads
+  frameRetries dw     ; must survive calls to _msu1SeekToFrame
+  forceFrameSeek db
+  audioReady db
   bpp	db
   fps db
-  frameCount dw
+  frameCount ds 3
   chapterCount dw
-  currentFrame dw
+  currentFrame ds 3
   currentFramePointer ds 4
   currentChapter dw
   currentChapterPointer ds 4
@@ -72,22 +60,17 @@
   framebuffer.2.tiles dw
   framebuffer.2.tilemap dw
   framebuffer.2.palette dw
-  framebuffer.current.tiles dw
-  framebuffer.current.tilemap dw
-  framebuffer.current.palette dw
   framebuffer.current.pointer dw
-  currentFramebuffer ds 4
-  currentStart dw
-  currentLength dw
-  frameCycle db
+  paused db
   frameBusy db
-  frameWait db
+  cadenceHold db
+  cadencePhase dw
   tileTransferRemainder dw
-  tileTransferOffset dw
+  audioGraceFrames db
   videoMask ds 4
   videoMode db
-  videoSkipFrame dw
-  audioGraceFrames db
+  audioPending db
+  audioResumePending db
 .endst
 
 ;zp-vars
@@ -106,7 +89,7 @@ zpLen ds 0
 .ramsection "global msu1 vars" bank 0 slot 1
 MSU1.GLOBAL.START ds 0
 
-GLOBAL.currentFrame dw
+GLOBAL.currentFrame ds 3
 GLOBAL.currentChapter dw
 GLOBAL.videoPlaying db
 
@@ -121,4 +104,3 @@ msu1HardwareIdentifier:
 	.db "S-MSU1"
 msu1HardwareIdentifier.end:
 .ends
-

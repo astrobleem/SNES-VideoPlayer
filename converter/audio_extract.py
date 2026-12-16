@@ -9,10 +9,12 @@ Extracts audio from video files and converts to MSU-1 PCM format:
   - "MSU1" magic header + 4-byte loop point (LE)
 """
 
+import math
 import os
+import shutil
 import struct
 import subprocess
-import shutil
+import tempfile
 
 # MSU-1 audio constants
 AUDIO_SAMPLE_RATE = 44100
@@ -29,95 +31,82 @@ def find_ffmpeg():
     return 'ffmpeg'
 
 
+class NoAudioStreamError(RuntimeError):
+    """The input contains no audio stream to convert."""
+
+
 def extract_audio(input_path, output_pcm_path, ffmpeg='ffmpeg',
                   start_time=None, duration=None, loop_point=0,
-                  sample_rate=AUDIO_SAMPLE_RATE, channels=AUDIO_CHANNELS):
-    """Extract audio from a video/audio file and convert to MSU-1 PCM format.
+                  sample_rate=AUDIO_SAMPLE_RATE, channels=AUDIO_CHANNELS,
+                  target_samples=None):
+    """Extract MSU-1 PCM starting at the requested point on the video timeline.
 
-    Args:
-        input_path: Path to source video or audio file
-        output_pcm_path: Path to output .pcm file
-        ffmpeg: Path to ffmpeg executable
-        start_time: Start time in seconds (None = from beginning)
-        duration: Duration in seconds (None = entire file)
-        loop_point: MSU-1 loop point in samples (0 = no loop)
-        sample_rate: Output sample rate (default 44100)
-        channels: Output channel count (default 2 = stereo)
-
-    Returns:
-        True on success, False on error
+    When supplied, target_samples is the exact number of stereo sample frames
+    to write. Pad short audio (including cuts after its end) with silence.
     """
-    # Build ffmpeg command for raw PCM extraction
-    raw_path = output_pcm_path + '.raw'
+    start = 0.0 if start_time is None else start_time
+    if not math.isfinite(start) or start < 0:
+        raise ValueError("Start time must be finite and nonnegative")
+    if duration is not None and (not math.isfinite(duration) or duration <= 0):
+        raise ValueError("Duration must be finite and positive")
+    if target_samples is not None and (not isinstance(target_samples, int) or target_samples <= 0):
+        raise ValueError("Target sample count must be a positive integer")
 
-    cmd = [ffmpeg, '-y']
-
-    # Input seeking (coarse + precise for large files)
-    if start_time is not None and start_time > 0:
-        pre_seek = max(0, start_time - 5)
-        precise_offset = start_time - pre_seek
-        cmd.extend(['-ss', f'{pre_seek:.3f}'])
-        cmd.extend(['-i', input_path])
-        cmd.extend(['-ss', f'{precise_offset:.3f}'])
-    else:
-        cmd.extend(['-i', input_path])
-
+    # Decode from the beginning. An input seek can lose samples to coarse
+    # packet timestamps or change the resampler phase. Keep any initial delay
+    # as silence, then cut at the exact requested output sample.
+    first = round(start * sample_rate)
+    length = target_samples
     if duration is not None:
-        cmd.extend(['-t', f'{duration:.3f}'])
+        limit = round(duration * sample_rate)
+        length = min(limit, length) if length is not None else limit
+    trim = f'atrim=start_sample={first}'
+    if length is not None:
+        trim += f':end_sample={first + length}'
+    cmd = [
+        ffmpeg, '-nostdin', '-v', 'error', '-xerror', '-i', input_path, '-map', '0:a:0',
+        '-af', f'aresample={sample_rate}:async=1:first_pts=0,{trim},asetpts=PTS-STARTPTS',
+        '-ar', str(sample_rate), '-ac', str(channels),
+        '-f', 's16le', '-c:a', 'pcm_s16le', 'pipe:1'
+    ]
 
-    cmd.extend([
-        '-vn',                        # No video
-        '-ar', str(sample_rate),      # Sample rate
-        '-ac', str(channels),         # Channels
-        '-f', 's16le',                # Raw signed 16-bit LE
-        '-acodec', 'pcm_s16le',       # PCM codec
-        raw_path
-    ])
-
+    # FFmpeg writes straight after the header. Never buffer the track in RAM
+    # or expose a partial replacement of a previously converted PCM.
+    header = MSU1_MAGIC + struct.pack('<I', loop_point)
+    folder = os.path.dirname(os.path.abspath(output_pcm_path))
+    tmp = tempfile.NamedTemporaryFile(dir=folder, suffix='.pcm', delete=False)
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-        if result.returncode != 0:
-            error_msg = result.stderr[-300:] if result.stderr else 'unknown'
-            raise RuntimeError(f"ffmpeg audio extraction failed: {error_msg}")
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("ffmpeg audio extraction timed out (>5 min)")
-
-    # Wrap raw PCM with MSU-1 header
-    try:
-        header = MSU1_MAGIC + struct.pack('<I', loop_point)
-
-        with open(raw_path, 'rb') as f:
-            raw_pcm = f.read()
-
-        with open(output_pcm_path, 'wb') as f:
-            f.write(header)
-            f.write(raw_pcm)
-
-        # Clean up raw file
-        os.remove(raw_path)
-        return True
-
-    except IOError as e:
-        raise RuntimeError(f"Failed to write PCM file: {e}")
+        with tmp:
+            tmp.write(header)
+            tmp.flush()
+            result = subprocess.run(cmd, stdout=tmp, stderr=subprocess.PIPE, timeout=3600)
+            if result.returncode:
+                message = result.stderr.decode(errors='replace').strip()
+                if 'matches no streams' in message:
+                    raise NoAudioStreamError("Input has no audio stream")
+                raise RuntimeError(f"ffmpeg audio extraction failed: {message[-1000:]}")
+            if target_samples is not None:
+                tmp.truncate(len(header) + target_samples * channels * 2)
+            elif os.fstat(tmp.fileno()).st_size == len(header):
+                raise RuntimeError("No audio samples in selected time range")
+        os.replace(tmp.name, output_pcm_path)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("ffmpeg audio extraction timed out (>1 hour)") from exc
+    except OSError as exc:
+        raise RuntimeError(f"Could not extract PCM: {exc}") from exc
+    finally:
+        if os.path.exists(tmp.name):
+            os.remove(tmp.name)
+    return True
 
 
 def extract_audio_from_video(video_path, output_pcm_path, ffmpeg='ffmpeg',
-                             duration=None, loop_point=0):
-    """Convenience: extract full audio from a video file to MSU-1 PCM.
-
-    Args:
-        video_path: Path to source video file
-        output_pcm_path: Path to output .pcm file
-        ffmpeg: Path to ffmpeg executable
-        duration: Max duration in seconds (None = full video)
-        loop_point: MSU-1 loop point in samples (0 = no loop)
-
-    Returns:
-        True on success
-    """
+                             duration=None, loop_point=0, start_time=None,
+                             target_samples=None):
+    """Extract 44.1 kHz stereo PCM, or raise NoAudioStreamError for silent video."""
     return extract_audio(
-        video_path, output_pcm_path,
-        ffmpeg=ffmpeg, duration=duration, loop_point=loop_point
+        video_path, output_pcm_path, ffmpeg=ffmpeg, duration=duration,
+        loop_point=loop_point, start_time=start_time, target_samples=target_samples
     )
 
 

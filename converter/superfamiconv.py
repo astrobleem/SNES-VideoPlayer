@@ -39,7 +39,7 @@ def find_superfamiconv():
 
 
 def convert_frame_sfc(png_path, pal_file, tile_file, map_file,
-                      num_palettes=2, max_tiles=384, sfc_path=None):
+                      num_palettes=8, max_tiles=512, sfc_path=None):
     """Convert a PNG frame to SNES tile data using SuperFamiconv.
 
     Runs three steps: palette → tiles → map.

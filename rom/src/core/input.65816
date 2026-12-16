@@ -80,6 +80,7 @@ core.input.reset:
   rep #$31
   jsr core.input.resetMask
   stz.w inputDevice.trigger,x
+  stz.w GLOBAL.pendingTrigger
   stz.w inputDevice.old,x
   stz.w inputDevice.press,x
   plp
@@ -118,15 +119,46 @@ CheckJoypadModeLUT:
 CheckJoypadVoid:
 	rts
 
-;fast joy1 checker. check this late in nmi so we don't have to wait for auto joypad read to finish:
+; The MSU DMA can straddle the automatic joypad latch. Sample port 1
+; here, after the bus is free, once per NMI even on upload frames. Wait
+; out any in-progress auto-read before touching the controller latch.
 CheckJoypadSinglePlayer:
-	  lda.l HVBJOY
-	  bit #HVBJOY_AUTO_JOY_STATUS
-	  bne CheckJoypadSinglePlayer
+  lda.l HVBJOY
+  bit #HVBJOY_AUTO_JOY_STATUS
+  bne CheckJoypadSinglePlayer
 
-	ldx #INPUT.DEVICE.ID.0
-	jsr _checkInputDevice
-	rts
+  lda #JOYSER0_LATCH
+  sta.l JOYSER0
+  nop
+  nop
+  lda #0
+  sta.l JOYSER0
+  ldx #8
+- lda.l JOYSER0
+  lsr a
+  rol.w inputDevice.press&$ffff+1
+  dex
+  bne -
+  ldx #8
+- lda.l JOYSER0
+  lsr a
+  rol.w inputDevice.press
+  dex
+  bne -
+
+  ; An object tick can span multiple vblanks. Collect new presses until
+  ; the next tick without changing the snapshot seen by events in this one.
+  rep #$30
+  lda.w inputDevice.trigger
+  pha
+  ldx #INPUT.DEVICE.ID.0
+  jsr _checkInputDevice
+  lda.w inputDevice.trigger
+  ora.w GLOBAL.pendingTrigger
+  sta.w GLOBAL.pendingTrigger
+  pla
+  sta.w inputDevice.trigger
+  rts
 
 _checkInputDevice:
 	rep #$30
@@ -134,11 +166,10 @@ _checkInputDevice:
 	lda.w inputDevice.old,x	;get last button state
 	eor #$ffff			;xor
 	sta.w inputDevice.trigger,x
-	lda.l JOY1L
-	sta.w inputDevice.press,x
+	lda.w inputDevice.press,x
 	sta.w inputDevice.old,x
 	and.w inputDevice.trigger,x	;and and only get buttons that werent pressed last frame
 	sta.w inputDevice.trigger,x	;store in joypad buffer
+_checkInputDevice.done:
 	rts
 .ends
-

@@ -1,38 +1,43 @@
 #!/usr/bin/env python3
-"""
-pipeline.py - Orchestration pipeline for SNES-VideoPlayer conversion
+"""Convert a clip and publish its matched ROM, video, audio and ZIP together."""
 
-Coordinates the full video-to-MSU-1 pipeline:
-  1. Extract frames from video (ffmpeg)
-  2. Extract audio from video (ffmpeg -> MSU-1 PCM)
-  3. Convert frames to SNES tiles (parallel with ThreadPoolExecutor)
-  4. Package into .msu file
-
-Provides progress callbacks for GUI integration.
-"""
-
-import os
-import sys
-import time
-import glob
-import tempfile
-import shutil
+import hashlib
 import logging
+import os
+import shutil
+import tempfile
+import time
 import zipfile
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor, CancelledError
+from contextlib import closing
+from pathlib import Path
 
-from frame_extract import (extract_frames, get_extracted_frames, get_video_info,
-                           find_ffmpeg, SCALE_STRETCH)
-from audio_extract import extract_audio_from_video
-from tile_convert import (convert_frame, compute_shared_palette,
-                          FRAME_WIDTH, FRAME_HEIGHT,
-                          MAX_PALETTES, MAX_TILES,
-                          DEFAULT_DITHER, DEFAULT_ENGINE)
-from msu_package import package_single_chapter, MSU_TITLE
-from preview import reconstruct_to_pil
+if __package__:
+    from . import audio_extract, frame_extract, msu_package, tile_convert
+else:
+    import audio_extract, frame_extract, msu_package, tile_convert
 
-logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
 logger = logging.getLogger(__name__)
+ROM = Path(__file__).resolve().parent.parent / 'prebuilt' / 'SNESVideoPlayer.sfc'
+MSU_TITLE = msu_package.MSU_TITLE
+MAX_PALETTES = tile_convert.MAX_PALETTES
+MAX_TILES = tile_convert.MAX_TILES
+DEFAULT_ENGINE = tile_convert.DEFAULT_ENGINE
+DEFAULT_DITHER = tile_convert.DEFAULT_DITHER
+DEFAULT_PALETTE_METHOD = tile_convert.DEFAULT_PALETTE_METHOD
+SCALE_STRETCH = frame_extract.SCALE_STRETCH
+
+
+def shared_palette_sample_indices(frame_count):
+    """Select at most 20 frames spanning both ends of the selected interval."""
+    count = min(frame_count, 20)
+    return [round(i * (frame_count - 1) / max(1, count - 1)) for i in range(count)]
+
+
+def shared_palette_for_frames(frames, num_palettes, grayscale, palette_method=DEFAULT_PALETTE_METHOD):
+    sample = [frames[i] for i in shared_palette_sample_indices(len(frames))]
+    return tile_convert.compute_shared_palette(sample, num_palettes, grayscale, palette_method)
 
 
 class PipelineProgress:
@@ -76,379 +81,231 @@ class PipelineProgress:
 
 
 class ConversionPipeline:
-    """Full video-to-MSU-1 conversion pipeline."""
-
-    # Phase weights for overall progress calculation
-    PHASE_WEIGHTS = {
-        'extract_frames': 0.10,
-        'extract_audio': 0.05,
-        'convert_tiles': 0.75,
-        'package_msu': 0.10,
-    }
+    """Frames stay on disk until conversion. Encoded data streams into the MSU."""
 
     def __init__(self, video_path, output_path, workers=4,
                  ffmpeg=None, title=MSU_TITLE, fps=24,
                  num_palettes=MAX_PALETTES, max_tiles=MAX_TILES,
                  dither_method=DEFAULT_DITHER, engine=DEFAULT_ENGINE,
                  deinterlace=False, start_time=None, duration=None,
-                 segments=None, scale_mode=SCALE_STRETCH, aspect_ratio=None):
-        """Initialize the conversion pipeline.
-
-        Args:
-            video_path: Path to source video file
-            output_path: Path to output .msu file
-            workers: Number of parallel workers for tile conversion
-            ffmpeg: Path to ffmpeg (None = auto-detect)
-            title: MSU-1 title string (21 chars)
-            fps: Playback frame rate
-            num_palettes: Number of sub-palettes per frame (default 2)
-            max_tiles: Maximum tiles per frame (default 384)
-            dither_method: Dithering method ('none', 'floyd-steinberg', 'ordered')
-            engine: Conversion engine ('builtin' or 'superfamiconv')
-            deinterlace: Apply deinterlace filter
-            start_time: Start time in seconds (None = beginning)
-            duration: Duration in seconds (None = full video)
-            segments: SegmentList for per-segment quality settings (None = use global settings)
-            scale_mode: Video scaling mode ('stretch', 'fit', 'crop')
-            aspect_ratio: Optional aspect ratio override (e.g. '16:9')
-        """
-        self.video_path = video_path
-        self.output_path = output_path
+                 segments=None, scale_mode=SCALE_STRETCH, aspect_ratio=None,
+                 palette_method=DEFAULT_PALETTE_METHOD, grayscale=False, shared_palette=False):
+        self.video_path = os.fspath(video_path)
+        output = Path(output_path)
+        if output.suffix.lower() != '.msu':
+            output = Path(str(output) + '.msu')
+        self.output_path = str(output)
         self.workers = workers
-        self.ffmpeg = ffmpeg or find_ffmpeg()
+        self.ffmpeg = ffmpeg or frame_extract.find_ffmpeg()
         self.title = title
         self.fps = fps
         self.num_palettes = num_palettes
         self.max_tiles = max_tiles
         self.dither_method = dither_method
         self.engine = engine
+        self.palette_method = palette_method
+        self.grayscale = grayscale
+        self.shared_palette = shared_palette
         self.deinterlace = deinterlace
         self.start_time = start_time
         self.duration = duration
         self.segments = segments
-        # Scale mode and aspect ratio are global settings that affect how
-        # ffmpeg extracts frames — not per-segment because AR is a property
-        # of the source video. Passed through to extract_frames() in phase 1.
         self.scale_mode = scale_mode
         self.aspect_ratio = aspect_ratio
-
         self.progress = PipelineProgress()
-        self.temp_dir = None
-        self.frame_dir = None
+
+    def _check_cancel(self):
+        if self.progress.cancelled:
+            raise CancelledError()
+
+    def _validate(self, paths):
+        if not ROM.is_file():
+            raise FileNotFoundError(f"Missing player ROM at {ROM}")
+        if self.title.strip().upper() != MSU_TITLE.strip() or self.fps != msu_package.FPS:
+            raise ValueError("The supplied ROM requires SNES VIDEO PLAYER and header rate 24")
+        if not isinstance(self.workers, int) or self.workers < 1:
+            raise ValueError("At least one worker is required")
+        for cfg in [self] + (self.segments.segments if self.segments else []):
+            if not 1 <= cfg.num_palettes <= MAX_PALETTES or not 1 <= cfg.max_tiles <= MAX_TILES:
+                raise ValueError("Expected 1–8 palettes and 1–512 tiles")
+            if cfg.palette_method not in ('tileaware', 'kmeans'):
+                raise ValueError("Unknown palette method")
+            if cfg.dither_method not in ('none', 'ordered', 'floyd-steinberg'):
+                raise ValueError("Unknown dithering method")
+            if cfg.engine not in ('builtin', 'superfamiconv'):
+                raise ValueError("Unknown conversion engine")
+        for path in paths:
+            if path.resolve() == Path(self.video_path).resolve():
+                raise ValueError("An output would overwrite the input video")
+            if path.is_dir():
+                raise IsADirectoryError(str(path))
+            if path.suffix == '.sfc' and path.exists():
+                with path.open('rb') as old:
+                    old.seek(0xffc0)
+                    if old.read(21) != MSU_TITLE.encode('ascii'):
+                        raise ValueError(f"Choose another name to avoid overwriting {path.name}")
+
+    @staticmethod
+    def _publish(work, targets):
+        # A ROM or ZIP may be locked on Windows. Roll back the other files
+        # if replacing any member of the set fails.
+        replaced = []
+        try:
+            for target in targets:
+                backup = Path(work) / (target.name + '.previous')
+                if target.exists():
+                    os.replace(target, backup)
+                replaced.append((target, backup))
+                os.replace(Path(work) / target.name, target)
+        except OSError:
+            for target, backup in reversed(replaced):
+                if backup.exists():
+                    os.replace(backup, target)
+                elif target.exists():
+                    target.unlink()
+            raise
 
     def run(self):
-        """Run the full conversion pipeline.
-
-        Returns:
-            True on success, False on error
-        """
-        start_time_wall = time.time()
-
+        """Return False on failure or cancellation. Publish only fully built files."""
+        started = time.monotonic()
         try:
-            # Create temp directory for intermediate files
-            self.temp_dir = tempfile.mkdtemp(prefix='snes_vp_')
-            self.frame_dir = os.path.join(self.temp_dir, 'frames')
-            os.makedirs(self.frame_dir, exist_ok=True)
-
-            logger.info("Starting conversion pipeline")
-            logger.info("  Video: %s", self.video_path)
-            logger.info("  Output: %s", self.output_path)
-            logger.info("  Workers: %d", self.workers)
-            logger.info("  Temp dir: %s", self.temp_dir)
-
-            # Phase 1: Extract frames
-            if self.progress.cancelled:
-                return False
-            frame_count = self._extract_frames()
-            if frame_count <= 0:
-                self.progress.report_error("No frames extracted from video")
-                return False
-
-            # Phase 2: Extract audio
-            if self.progress.cancelled:
-                return False
-            audio_path = self._extract_audio()
-
-            # Phase 3: Convert tiles
-            if self.progress.cancelled:
-                return False
-            frame_data = self._convert_tiles()
-            if not frame_data:
-                self.progress.report_error("No frames converted successfully")
-                return False
-
-            # Phase 4: Package MSU
-            if self.progress.cancelled:
-                return False
-            self._package_msu(frame_data, audio_path)
-
-            # Phase 5: Create zip
-            if self.progress.cancelled:
-                return False
-            zip_path = self._create_zip(len(frame_data))
-
-            elapsed = time.time() - start_time_wall
-            msg = f"Conversion complete in {elapsed:.1f}s ({len(frame_data)} frames)"
-            logger.info(msg)
-            self.progress.update(1.0, 1.0, msg)
-
+            self._check_cancel()
+            output = Path(self.output_path).absolute()
+            targets = [output, output.with_name(output.stem + '-0.pcm'),
+                       output.with_suffix('.sfc'), output.with_suffix('.zip')]
+            self._validate(targets)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix='.snes-', dir=output.parent) as work:
+                msu, pcm, rom, archive = [Path(work) / p.name for p in targets]
+                self.progress.set_phase('extract_frames', 'Extracting video frames...')
+                frame_dir = os.path.join(work, 'frames')
+                count = frame_extract.extract_frames(
+                    self.video_path, frame_dir, ffmpeg=self.ffmpeg,
+                    start_time=self.start_time, duration=self.duration, deinterlace=self.deinterlace,
+                    scale_mode=self.scale_mode, aspect_ratio=self.aspect_ratio)
+                if not count:
+                    raise ValueError("No frames extracted from video")
+                self.progress.update(1, 0.10, f"Extracted {count} frames")
+                self._check_cancel()
+                self._extract_audio(pcm, count)
+                self._check_cancel()
+                frames = frame_extract.get_extracted_frames(frame_dir)
+                with closing(self._convert_tiles(frames)) as data:
+                    msu_package.package_single_chapter(msu, data, frame_count=count)
+                self._check_cancel()
+                self.progress.set_phase('package_msu', 'Packaging video, audio and ROM...')
+                shutil.copyfile(ROM, rom)
+                self._create_zip(archive, (rom, msu, pcm), count)
+                self._check_cancel()
+                self._publish(work, targets)
+            elapsed = time.monotonic() - started
+            self.progress.update(1, 1, f"Conversion complete in {elapsed:.1f}s ({count} frames)")
             if self.progress.on_complete:
-                self.progress.on_complete(zip_path or self.output_path)
-
+                self.progress.on_complete(str(targets[-1]))
             return True
-
-        except Exception as e:
-            self.progress.report_error(str(e))
-            logger.error("Pipeline error: %s", e)
+        except CancelledError:
+            return False
+        except Exception as exc:
+            self.progress.report_error(str(exc))
+            logger.error("Pipeline error: %s", exc)
             return False
 
-        finally:
-            # Clean up temp directory
-            if self.temp_dir and os.path.isdir(self.temp_dir):
-                try:
-                    shutil.rmtree(self.temp_dir)
-                except OSError:
-                    pass
-
-    def _extract_frames(self):
-        """Phase 1: Extract video frames."""
-        self.progress.set_phase('extract_frames', 'Extracting video frames...')
-
-        # Get video info for progress estimation
-        info = get_video_info(self.video_path, self.ffmpeg)
-        estimated_frames = info['num_frames'] if info else 0
-
-        frame_count = extract_frames(
-            self.video_path, self.frame_dir,
-            ffmpeg=self.ffmpeg,
-            start_time=self.start_time,
-            duration=self.duration,
-            deinterlace=self.deinterlace,
-            width=FRAME_WIDTH,
-            height=FRAME_HEIGHT,
-            scale_mode=self.scale_mode,
-            aspect_ratio=self.aspect_ratio,
-        )
-
-        weight = self.PHASE_WEIGHTS['extract_frames']
-        self.progress.update(1.0, weight, f"Extracted {frame_count} frames")
-        logger.info("Extracted %d frames", frame_count)
-        return frame_count
-
-    def _extract_audio(self):
-        """Phase 2: Extract audio."""
+    def _extract_audio(self, pcm, count):
         self.progress.set_phase('extract_audio', 'Extracting audio...')
-
-        audio_path = os.path.join(self.temp_dir, 'audio.pcm')
-
+        samples = round(count * audio_extract.AUDIO_SAMPLE_RATE * 1001 / 24000)
+        length = len(audio_extract.MSU1_AUDIO_HEADER) + samples * 4
+        if length > msu_package.MAX_FILE_SIZE:
+            raise ValueError("PCM exceeds 4 GiB. Split the video into shorter clips.")
         try:
-            extract_audio_from_video(
-                self.video_path, audio_path,
-                ffmpeg=self.ffmpeg,
-                duration=self.duration,
-            )
-            logger.info("Audio extracted: %s", audio_path)
-        except Exception as e:
-            logger.warning("Audio extraction failed (continuing without audio): %s", e)
-            audio_path = None
+            audio_extract.extract_audio_from_video(
+                self.video_path, str(pcm), ffmpeg=self.ffmpeg, start_time=self.start_time,
+                duration=self.duration, target_samples=samples)
+        except audio_extract.NoAudioStreamError:
+            # Keep track 0 available and never reuse a previous video's soundtrack.
+            with pcm.open('wb') as f:
+                f.write(audio_extract.MSU1_AUDIO_HEADER)
+                f.truncate(length)
+        if pcm.stat().st_size != length:
+            raise ValueError("Audio length does not match the extracted frames")
+        self.progress.update(1, 0.15, "Audio extraction complete")
 
-        weight = self.PHASE_WEIGHTS['extract_frames'] + self.PHASE_WEIGHTS['extract_audio']
-        self.progress.update(1.0, weight, "Audio extraction complete")
-        return audio_path
+    def _settings(self, index):
+        if self.segments:
+            segment = self.segments.settings_for_frame(
+                index, frame_extract.TARGET_FPS_FLOAT, start_offset=self.start_time or 0.0)
+            if segment is not None:
+                return segment
+        return self
 
-    def _convert_tiles(self):
-        """Phase 3: Convert PNG frames to SNES tiles."""
+    def _shared_palettes(self, frames):
+        groups = {}
+        for idx, path in enumerate(frames):
+            cfg = self._settings(idx)
+            if cfg.shared_palette and cfg.engine == 'builtin':
+                groups.setdefault(id(cfg), (cfg, []))[1].append(path)
+        palettes = {}
+        for key, (cfg, paths) in groups.items():
+            self._check_cancel()
+            palettes[key] = shared_palette_for_frames(
+                paths, cfg.num_palettes, cfg.grayscale, cfg.palette_method)
+        return palettes
+
+    def _convert_tiles(self, frames):
         self.progress.set_phase('convert_tiles', 'Converting frames to SNES tiles...')
-
-        frames = get_extracted_frames(self.frame_dir)
         total = len(frames)
-        if total == 0:
-            return []
-
-        # Pre-compute shared palettes for segments that request it
-        shared_palettes = {}  # seg_idx -> list of sub-palettes
-        if self.segments is not None:
-            start_offset = self.start_time or 0.0
-            for seg_idx, seg in enumerate(self.segments.segments):
-                if not seg.shared_palette or seg.engine != 'builtin':
-                    continue
-                # Find frame index range for this segment
-                seg_frames = []
-                for i, png_path in enumerate(frames):
-                    t = start_offset + i / self.fps
-                    if seg.start_time <= t < seg.end_time:
-                        seg_frames.append(png_path)
-                if not seg_frames:
-                    continue
-                # Sample up to 20 evenly spaced frames
-                n_sample = min(20, len(seg_frames))
-                step = max(1, len(seg_frames) // n_sample)
-                sample_paths = [seg_frames[i * step] for i in range(n_sample)
-                                if i * step < len(seg_frames)]
-                logger.info("Computing shared palette for segment %d (%d sample frames)",
-                            seg_idx, len(sample_paths))
-                shared_palettes[seg_idx] = compute_shared_palette(
-                    sample_paths, seg.num_palettes, seg.grayscale)
-
-        frame_data = [None] * total  # Preserve order
-        completed = 0
-        failed = 0
-
-        base_weight = self.PHASE_WEIGHTS['extract_frames'] + self.PHASE_WEIGHTS['extract_audio']
-        tile_weight = self.PHASE_WEIGHTS['convert_tiles']
-
-        def convert_one(idx_path):
-            idx, png_path = idx_path
-
-            # Per-frame segment lookup: use segment settings if available
-            f_grayscale = False
-            f_shared_palette = None
-            if self.segments is not None:
-                start_offset = self.start_time or 0.0
-                t = start_offset + idx / self.fps
-                seg = self.segments.settings_for_frame(idx, self.fps,
-                                                       start_offset=start_offset)
-                if seg is not None:
-                    f_num_palettes = seg.num_palettes
-                    f_max_tiles = seg.max_tiles
-                    f_dither = seg.dither_method
-                    f_engine = seg.engine
-                    f_grayscale = seg.grayscale
-                    seg_idx = self.segments.segment_index_for_time(t)
-                    f_shared_palette = shared_palettes.get(seg_idx)
-                else:
-                    f_num_palettes = self.num_palettes
-                    f_max_tiles = self.max_tiles
-                    f_dither = self.dither_method
-                    f_engine = self.engine
-            else:
-                f_num_palettes = self.num_palettes
-                f_max_tiles = self.max_tiles
-                f_dither = self.dither_method
-                f_engine = self.engine
-
-            success, err = convert_frame(png_path, num_palettes=f_num_palettes,
-                                         max_tiles=f_max_tiles,
-                                         dither_method=f_dither,
-                                         engine=f_engine,
-                                         grayscale=f_grayscale,
-                                         shared_palette=f_shared_palette)
-            if not success:
-                return idx, None, err
-
-            base = png_path[:-4]
-            with open(base + '.tiles', 'rb') as f:
-                tiles = f.read()
-            with open(base + '.tilemap', 'rb') as f:
-                tilemap = f.read()
-            with open(base + '.palette', 'rb') as f:
-                palette = f.read()
-
-            return idx, (tiles, tilemap, palette), ""
-
-        with ThreadPoolExecutor(max_workers=self.workers) as executor:
-            futures = {executor.submit(convert_one, (i, p)): i
-                       for i, p in enumerate(frames)}
-
-            for future in as_completed(futures):
-                if self.progress.cancelled:
-                    executor.shutdown(wait=False, cancel_futures=True)
-                    return []
-
-                idx, data, err = future.result()
-                if data is not None:
-                    frame_data[idx] = data
-                    completed += 1
-
-                    # Notify with preview data
+        palettes = self._shared_palettes(frames)
+        window = 2 * self.workers
+        with ThreadPoolExecutor(max_workers=self.workers) as pool:
+            # Reuse repeated PNGs (animation holds) only within the same settings.
+            # The key includes the segment identity, so learned palettes never leak.
+            cache = OrderedDict()
+            pending = deque()
+            next_idx = 0
+            try:
+                for idx, path in enumerate(frames):
+                    self._check_cancel()
+                    while next_idx < total and len(pending) < window:
+                        cfg = self._settings(next_idx)
+                        png = frames[next_idx]
+                        key = id(cfg), hashlib.sha256(Path(png).read_bytes()).digest()
+                        if key in cache:
+                            cache.move_to_end(key)
+                        else:
+                            cache[key] = pool.submit(
+                                tile_convert.convert_frame_to_bytes, png,
+                                num_palettes=cfg.num_palettes, max_tiles=cfg.max_tiles,
+                                engine=cfg.engine, dither_method=cfg.dither_method,
+                                grayscale=cfg.grayscale, shared_palette=palettes.get(id(cfg)),
+                                palette_method=cfg.palette_method)
+                            if len(cache) > max(16, window):
+                                cache.popitem(last=False)
+                        pending.append(cache[key])
+                        next_idx += 1
+                    try:
+                        data = pending.popleft().result()
+                    except Exception as exc:
+                        raise RuntimeError(f"Frame {idx + 1} failed: {exc}") from exc
+                    self._check_cancel()
                     if self.progress.on_frame_converted:
-                        self.progress.on_frame_converted(
-                            completed, total, data[0], data[1], data[2],
-                            frames[idx]
-                        )
-                else:
-                    failed += 1
-                    if failed <= 3:
-                        logger.warning("Frame %d failed: %s", idx, err)
+                        self.progress.on_frame_converted(idx + 1, total, *data, path)
+                    fraction = (idx + 1) / total
+                    self.progress.update(fraction, 0.15 + 0.75 * fraction,
+                                         f"Converted {idx + 1}/{total} frames")
+                    yield data
+            finally:
+                for future in pending:
+                    future.cancel()
 
-                progress = completed / total
-                overall = base_weight + tile_weight * progress
-                self.progress.update(
-                    progress, overall,
-                    f"Converted {completed}/{total} frames ({failed} failed)"
-                )
-
-        # Filter out None entries (failed frames)
-        frame_data = [fd for fd in frame_data if fd is not None]
-        logger.info("Converted %d/%d frames (%d failed)", completed, total, failed)
-        return frame_data
-
-    def _package_msu(self, frame_data, audio_path):
-        """Phase 4: Package into .msu file."""
-        self.progress.set_phase('package_msu', 'Packaging MSU-1 file...')
-
-        audio_data = b''
-        if audio_path and os.path.isfile(audio_path):
-            with open(audio_path, 'rb') as f:
-                audio_data = f.read()
-
-        # Ensure output directory exists
-        os.makedirs(os.path.dirname(os.path.abspath(self.output_path)), exist_ok=True)
-
-        package_single_chapter(
-            self.output_path, frame_data,
-            audio_data=audio_data,
-            title=self.title,
-            fps=self.fps,
-        )
-
-        overall = (self.PHASE_WEIGHTS['extract_frames'] +
-                   self.PHASE_WEIGHTS['extract_audio'] +
-                   self.PHASE_WEIGHTS['convert_tiles'] +
-                   self.PHASE_WEIGHTS['package_msu'])
-        self.progress.update(1.0, overall, "MSU-1 file packaged")
-        logger.info("MSU-1 file written: %s", self.output_path)
-
-    def _create_zip(self, num_frames):
-        """Phase 5: Zip the ROM, MSU, PCM, and FILE_ID.DIZ into a ready-to-play archive."""
+    def _create_zip(self, archive, files, count):
         self.progress.set_phase('create_zip', 'Creating zip archive...')
-
-        output_dir = os.path.dirname(os.path.abspath(self.output_path))
-        base = os.path.splitext(os.path.abspath(self.output_path))[0]
-        msu_path = self.output_path
-        pcm_path = base + '-0.pcm'
-
-        # Find the prebuilt ROM
-        converter_dir = os.path.dirname(os.path.abspath(__file__))
-        rom_path = os.path.join(converter_dir, '..', 'prebuilt', 'SNESVideoPlayer.sfc')
-        rom_path = os.path.normpath(rom_path)
-
-        if not os.path.isfile(rom_path):
-            logger.warning("Prebuilt ROM not found at %s, zip will not include .sfc", rom_path)
-            rom_path = None
-
-        # Build FILE_ID.DIZ
-        video_name = os.path.basename(self.video_path)
-        diz = (
-            f"Made with SNES Video Player Converter tool\n"
-            f"Source: {video_name}\n"
-            f"{num_frames} frames @ {self.fps}fps\n"
-        )
-
-        zip_path = base + '.zip'
-        with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
-            if rom_path:
-                zf.write(rom_path, 'SNESVideoPlayer.sfc')
-            if os.path.isfile(msu_path):
-                zf.write(msu_path, os.path.basename(msu_path))
-            if os.path.isfile(pcm_path):
-                zf.write(pcm_path, os.path.basename(pcm_path))
+        diz = ("Made with SNES Video Player Converter tool\n"
+               f"Source: {Path(self.video_path).name}\n"
+               f"{count} frames @ {frame_extract.TARGET_FPS} fps\n")
+        with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as zf:
+            for path in files:
+                self._check_cancel()
+                zf.write(path, path.name)
             zf.writestr('FILE_ID.DIZ', diz)
-
-        zip_size = os.path.getsize(zip_path) / 1024 / 1024
-        logger.info("Zip archive written: %s (%.1f MB)", zip_path, zip_size)
-        self.progress.update(1.0, 1.0, f"Zip archive created ({zip_size:.1f} MB)")
-        return zip_path
 
 
 def run_pipeline(video_path, output_path, workers=4, ffmpeg=None,
@@ -459,7 +316,8 @@ def run_pipeline(video_path, output_path, workers=4, ffmpeg=None,
                  segments=None,
                  scale_mode=SCALE_STRETCH, aspect_ratio=None,
                  progress_callback=None, frame_callback=None,
-                 complete_callback=None, error_callback=None):
+                 complete_callback=None, error_callback=None,
+                 palette_method=DEFAULT_PALETTE_METHOD, grayscale=False, shared_palette=False):
     """Convenience function to run the full pipeline with callbacks.
 
     Args:
@@ -468,14 +326,17 @@ def run_pipeline(video_path, output_path, workers=4, ffmpeg=None,
         workers: Parallel worker count
         ffmpeg: ffmpeg path (None = auto-detect)
         title: MSU-1 title
-        fps: Playback FPS
+        fps: Nominal ROM rate (24)
         deinterlace: Enable deinterlace
         start_time: Start time in seconds
         duration: Duration in seconds
-        num_palettes: Number of sub-palettes per frame (default 2)
-        max_tiles: Maximum tiles per frame (default 384)
+        num_palettes: Number of sub-palettes per frame (default 8)
+        max_tiles: Maximum tiles per frame (default 512)
         dither_method: Dithering method ('none', 'floyd-steinberg', 'ordered')
         engine: Conversion engine ('builtin' or 'superfamiconv')
+        palette_method: Built-in palette selection method
+        grayscale: Convert to monochrome
+        shared_palette: Learn a common palette across sampled frames
         segments: SegmentList for per-segment quality settings (None = use global settings)
         scale_mode: Video scaling mode ('stretch', 'fit', 'crop')
         aspect_ratio: Optional aspect ratio override (e.g. '16:9')
@@ -495,7 +356,8 @@ def run_pipeline(video_path, output_path, workers=4, ffmpeg=None,
         dither_method=dither_method, engine=engine,
         deinterlace=deinterlace,
         start_time=start_time, duration=duration,
-        segments=segments,
+        segments=segments, palette_method=palette_method,
+        grayscale=grayscale, shared_palette=shared_palette,
         scale_mode=scale_mode, aspect_ratio=aspect_ratio,
     )
 

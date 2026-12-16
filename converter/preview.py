@@ -7,7 +7,6 @@ results. Extracted from the Cliff Hanger Arcade benchmark_converters.py.
 """
 
 import os
-import sys
 
 # Ensure BLAS is single-threaded
 os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
@@ -61,7 +60,8 @@ def decode_tiles_4bpp_rgb(tiles_raw, palette_rgb, tile_pal_offsets=None):
 def parse_palette(pal_bytes):
     """Parse SNES BGR555 palette bytes to (N, 3) float32 RGB array in 0-255 range."""
     num_colors = len(pal_bytes) // 2
-    pal_rgb = np.zeros((max(16, num_colors), 3), dtype=np.float32)
+    # BG tilemap entries address up to 8 sub-palettes x 16 colors = 128 colors max
+    pal_rgb = np.zeros((max(128, num_colors), 3), dtype=np.float32)
     for i in range(num_colors):
         bgr555 = struct.unpack_from('<H', pal_bytes, i * 2)[0]
         pal_rgb[i, 0] = (bgr555 & 0x1F) * (255.0 / 31.0)
@@ -90,50 +90,27 @@ def reconstruct_image(tile_bytes, map_bytes, pal_bytes, width=256, height=160):
     # Parse palette
     pal_rgb = parse_palette(pal_bytes)
 
-    # Decode tiles to RGB
     tiles_raw = np.frombuffer(tile_bytes, dtype=np.uint8).reshape(num_tiles, BYTES_PER_TILE)
-
-    # Get per-tile palette offsets from tilemap
-    tilemap = np.frombuffer(map_bytes[:tiles_w * tiles_h * 2], dtype=np.uint16)
+    tilemap = np.frombuffer(map_bytes[:tiles_w * tiles_h * 2], dtype='<u2')
     tile_indices = tilemap & 0x3FF
-    pal_nums = (tilemap >> 10) & 0x7
-    h_flip = (tilemap >> 14) & 1
-    v_flip = (tilemap >> 15) & 1
 
-    # Build per-tile palette offset array for decode
-    # We need palette offsets indexed by unique tile ID. Since multiple tilemap
-    # entries can reference the same tile with different palettes, we decode
-    # all tiles with palette 0 and handle palette offsets during reconstruction.
-    tiles_rgb = decode_tiles_4bpp_rgb(tiles_raw, pal_rgb)  # (N, 192) using palette 0
-
-    # For multi-palette support, we need to decode per-tilemap-entry
+    # Decode all valid map entries in one batch. Reused tiles may have a
+    # different palette or orientation at each position. Leave gaps black.
     img = np.zeros((height, width, 3), dtype=np.float32)
-    for ty in range(tiles_h):
-        for tx in range(tiles_w):
-            map_idx = ty * tiles_w + tx
-            if map_idx >= len(tilemap):
-                continue
-            tidx = int(tile_indices[map_idx])
-            if tidx >= num_tiles:
-                continue
+    positions = np.flatnonzero(tile_indices < num_tiles)
+    if not len(positions):
+        return img
+    entries = tilemap[positions]
+    pal_offsets = ((entries >> 10) & 7) * 16
+    rgb = decode_tiles_4bpp_rgb(
+        tiles_raw[tile_indices[positions]], pal_rgb, pal_offsets).reshape(-1, 8, 8, 3)
+    h_flip = (entries & 0x4000) != 0
+    v_flip = (entries & 0x8000) != 0
+    rgb[h_flip] = rgb[h_flip, :, ::-1]
+    rgb[v_flip] = rgb[v_flip, ::-1, :]
 
-            # Get palette offset for this tilemap entry
-            pal_offset = int(pal_nums[map_idx]) * 16
-
-            # Re-decode this specific tile with its palette
-            tile_raw = tiles_raw[tidx:tidx+1]  # (1, 32)
-            tile_pal = np.array([pal_offset], dtype=np.uint16)
-            tile_rgb_data = decode_tiles_4bpp_rgb(tile_raw, pal_rgb, tile_pal)
-            tile_rgb = tile_rgb_data[0].reshape(8, 8, 3)
-
-            if h_flip[map_idx]:
-                tile_rgb = tile_rgb[:, ::-1, :]
-            if v_flip[map_idx]:
-                tile_rgb = tile_rgb[::-1, :, :]
-
-            y0, x0 = ty * 8, tx * 8
-            img[y0:y0+8, x0:x0+8, :] = tile_rgb
-
+    grid = img[:tiles_h * 8, :tiles_w * 8].reshape(tiles_h, 8, tiles_w, 8, 3)
+    grid[positions // tiles_w, :, positions % tiles_w] = rgb
     return img
 
 
@@ -151,8 +128,8 @@ def reconstruct_to_pil(tile_bytes, map_bytes, pal_bytes, width=256, height=160):
         PIL.Image.Image in RGB mode
     """
     img_arr = reconstruct_image(tile_bytes, map_bytes, pal_bytes, width, height)
-    img_uint8 = np.clip(img_arr, 0, 255).astype(np.uint8)
-    return Image.fromarray(img_uint8, 'RGB')
+    img_uint8 = np.clip(img_arr, 0, 255).round().astype(np.uint8)
+    return Image.fromarray(img_uint8)
 
 
 def compute_psnr(original_path, reconstructed, width=256, height=160):
@@ -167,7 +144,8 @@ def compute_psnr(original_path, reconstructed, width=256, height=160):
     Returns:
         PSNR in dB (float), or inf if images are identical
     """
-    orig = Image.open(original_path).convert('RGB')
+    with Image.open(original_path) as image:
+        orig = image.convert('RGB')
     if orig.size != (width, height):
         orig = orig.resize((width, height), Image.LANCZOS)
     orig_arr = np.array(orig, dtype=np.float32)

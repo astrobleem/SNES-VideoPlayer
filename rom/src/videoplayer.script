@@ -8,7 +8,7 @@
   .def vpSpc hashPtr.2
   .def vpMsu1 hashPtr.3
   ;hashPtr.4 = objBrightness (predefined in script.h)
-  .def vpPaused hashPtr.5
+  .def vpPaused this._tmp+4
 
   ;--- create SPC audio engine, upload samples ---
   NEW Spc.CLS.PTR vpSpc
@@ -79,9 +79,11 @@
   CALL Msu1.playVideo.MTD vpMsu1
   stz.b vpPaused
 
-  ;--- fade in for video ---
+  ; Stay dark until the first complete frame is queued for display.
+  lda #1
+  jsr GLOBAL.checkFrameReachedSavePc
   lda #BRIGHTNESS.FULL
-  CALL Brightness.fadeTo.MTD objBrightness
+  CALL Brightness.set.MTD objBrightness
 
   ;--- wait for video to finish, with pause/unpause on START ---
 _videoLoop:
@@ -109,37 +111,12 @@ _doResume:
       rts
 
 _videoNoToggle:
-  ;if paused, skip isDone check (pause sets videoPlaying=0 which isDone reads as done)
-  lda.b vpPaused
-  bne +
-    CALL Msu1.isDone.MTD vpMsu1
-    bcs _videoDone
-+
+  CALL Msu1.isDone.MTD vpMsu1
+  bcs _videoDone
     rts
 
 _videoDone:
-
-  ;--- fade out ---
-  lda #BRIGHTNESS.NONE
-  CALL Brightness.fadeTo.MTD objBrightness
-
-  jsr SavePC
-  CALL Brightness.isDone.MTD objBrightness
-  bcs +
-    rts
-+
-
-  ;--- kill MSU-1, restart video ---
-  CALL Msu1.kill.MTD vpMsu1
-  jsr core.cgram.clear
-
-  NEW Msu1.CLS.PTR vpMsu1
+  ; Rewind the existing player without blanking between loops.
   lda #0
   CALL Msu1.playVideo.MTD vpMsu1
-  stz.b vpPaused
-
-  lda #BRIGHTNESS.FULL
-  CALL Brightness.fadeTo.MTD objBrightness
-
   jmp _videoLoop
-

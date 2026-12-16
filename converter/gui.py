@@ -10,28 +10,121 @@ Provides a graphical interface for video-to-MSU-1 conversion with:
   - Settings for workers, deinterlace, start/duration
 """
 
+import logging
+import math
 import os
 import sys
+import tempfile
 import threading
+import time
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from copy import deepcopy
+from dataclasses import replace
 from tkinter import ttk, filedialog, messagebox, scrolledtext
-import logging
-from io import StringIO
+
+from PIL import Image
 
 # Ensure proper imports from the converter package
 CONVERTER_DIR = os.path.dirname(os.path.abspath(__file__))
 if CONVERTER_DIR not in sys.path:
     sys.path.insert(0, CONVERTER_DIR)
 
-from pipeline import ConversionPipeline, PipelineProgress
-from msu_package import MSU_TITLE
+from pipeline import ConversionPipeline, shared_palette_sample_indices
+from msu_package import MSU_TITLE, FPS
 from preview import reconstruct_to_pil
 from frame_extract import (find_ffmpeg, get_video_info, extract_single_frame,
+                           extract_frames, get_extracted_frames, TARGET_FPS_FLOAT,
                            SCALE_STRETCH, SCALE_FIT, SCALE_CROP)
 from tile_convert import (DITHER_NONE, DITHER_FLOYD_STEINBERG, DITHER_ORDERED,
-                          DEFAULT_DITHER, MAX_TILES, MAX_PALETTES,
+                          DEFAULT_DITHER, DEFAULT_PALETTE_METHOD, MAX_TILES, MAX_PALETTES,
+                          convert_frame_to_bytes, compute_shared_palette,
                           ENGINE_BUILTIN, ENGINE_SUPERFAMICONV, DEFAULT_ENGINE)
-from segments import SegmentList, Segment
+from segments import SegmentList
+
+
+DITHER_LABELS = {DITHER_NONE: "None", DITHER_FLOYD_STEINBERG: "Floyd-Steinberg",
+                 DITHER_ORDERED: "Ordered (Bayer)"}
+PALETTE_LABELS = {'tileaware': 'Tile-aware', 'kmeans': 'K-means'}
+ENGINE_LABELS = {ENGINE_BUILTIN: 'Built-in', ENGINE_SUPERFAMICONV: 'SuperFamiconv'}
+
+
+def _preview_palette(video, tmp, options, seg, trim_start, trim_end, cancel):
+    """Sample the same positions as a full conversion, estimated from source duration."""
+    # The user can also scrub outside the trimmed range.
+    begin = max(seg.start_time, trim_start)
+    end = min(seg.end_time, trim_end)
+    if begin >= end:
+        begin, end, trim_start = seg.start_time, seg.end_time, 0.0
+    def frame_at_or_after(timestamp):
+        # Compare on the same clock as SegmentList.settings_for_frame.
+        index = int((timestamp - trim_start) * TARGET_FPS_FLOAT)
+        return index + int(trim_start + index / TARGET_FPS_FLOAT < timestamp)
+
+    first = frame_at_or_after(begin)
+    stop = (round((end - trim_start) * TARGET_FPS_FLOAT) if end == trim_end
+            else frame_at_or_after(end))
+    samples = []
+    for index in shared_palette_sample_indices(max(1, stop - first)):
+        if cancel.is_set():
+            return None
+        seek = trim_start + (first + index) / TARGET_FPS_FLOAT
+        path = os.path.join(tmp, f'sample_{index}.png')
+        if extract_single_frame(video, path, seek_time=seek, **options):
+            samples.append(path)
+    if not samples:
+        raise RuntimeError("Could not sample the shared palette")
+    return compute_shared_palette(samples, seg.num_palettes, seg.grayscale, seg.palette_method)
+
+
+def _render_preview(video, seek, segments, options, trim_start, trim_end,
+                    clip, workers, cancel, progress):
+    """Render stills and clips with matching per-segment settings in private storage."""
+    with tempfile.TemporaryDirectory(prefix='snes_vp_preview_') as tmp:
+        if clip:
+            duration = min(2.0, trim_end - seek) if trim_start <= seek < trim_end else 2.0
+            extract_frames(video, tmp, start_time=seek, duration=duration, **options)
+            paths = get_extracted_frames(tmp)
+        else:
+            path = os.path.join(tmp, 'preview.png')
+            paths = [path] if extract_single_frame(video, path, seek_time=seek, **options) else []
+        if not paths:
+            raise RuntimeError("No preview frames at this position")
+
+        indexes = [segments.segment_index_for_time(seek + i / TARGET_FPS_FLOAT)
+                   for i in range(len(paths))]
+        palettes = {}
+        for idx in sorted(set(indexes)):
+            seg = segments.segments[idx]
+            if seg.shared_palette and seg.engine == ENGINE_BUILTIN:
+                palettes[idx] = _preview_palette(video, tmp, options, seg,
+                                                 trim_start, trim_end, cancel)
+            if cancel.is_set():
+                return []
+
+        def convert(i):
+            if cancel.is_set():
+                return
+            seg = segments.segments[indexes[i]]
+            data = convert_frame_to_bytes(
+                paths[i], num_palettes=seg.num_palettes, max_tiles=seg.max_tiles,
+                dither_method=seg.dither_method, engine=seg.engine,
+                grayscale=seg.grayscale, shared_palette=palettes.get(indexes[i]),
+                palette_method=seg.palette_method)
+            with Image.open(paths[i]) as image:
+                return image.copy(), reconstruct_to_pil(*data)
+
+        if not clip:
+            return [convert(0)]
+        frames = [None] * len(paths)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = {pool.submit(convert, i): i for i in range(len(paths))}
+            for done, task in enumerate(as_completed(pending), 1):
+                if cancel.is_set():
+                    return []
+                frames[pending[task]] = task.result()
+                progress(done, len(paths))
+        return frames
 
 
 class Tooltip:
@@ -87,22 +180,20 @@ class ConverterGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("SNES Video Player Converter")
-        self.root.geometry("900x700")
-        self.root.minsize(750, 550)
+        self.root.geometry("940x720")
+        self.root.minsize(820, 550)
 
         self.pipeline = None
         self.conversion_thread = None
         self.is_converting = False
-        self._preview_path = None       # cached path for re-conversion on settings change
         self._preview_timer = None      # debounce timer for quality setting changes
         self._video_path = None         # loaded video file for scrubber seeking
         self._video_duration = 0.0      # video duration in seconds
-        self._scrub_timer = None        # debounce timer for scrubber
         self._clip_frames = []          # list of (src_pil, snes_pil) for animation
-        self._clip_playing = False      # animation loop active
-        self._clip_frame_idx = 0        # current animation frame
+        self._clip_playing = False      # rendering or playing a clip
+        self._clip_start = 0.0          # monotonic playback start
         self._clip_timer = None         # after() id for animation tick
-        self._clip_cancel = None        # threading.Event to signal cancel
+        self._preview_cancel = None     # signal cancellation to preview worker
 
         # Per-segment quality settings
         self._segment_list = None           # SegmentList, created when video loads
@@ -117,16 +208,22 @@ class ConverterGUI:
         # Main container with padding
         main_frame = ttk.Frame(self.root, padding=10)
         main_frame.pack(fill=tk.BOTH, expand=True)
+        # Let the preview and log shrink before the controls on shorter displays.
+        main_frame.columnconfigure(0, weight=1)
+        main_frame.rowconfigure(2, weight=4)
+        main_frame.rowconfigure(7, weight=1)
 
         # --- File Selection ---
         file_frame = ttk.LabelFrame(main_frame, text="Files", padding=5)
-        file_frame.pack(fill=tk.X, pady=(0, 5))
+        file_frame.grid(row=0, column=0, sticky="nsew", pady=(0, 5))
 
         # Input video
         ttk.Label(file_frame, text="Input Video:").grid(row=0, column=0, sticky=tk.W, padx=5)
         self.input_var = tk.StringVar()
         input_entry = ttk.Entry(file_frame, textvariable=self.input_var, width=60)
         input_entry.grid(row=0, column=1, sticky=tk.EW, padx=5)
+        input_entry.bind('<Return>', lambda e: self._select_input(self.input_var.get().strip()))
+        input_entry.bind('<FocusOut>', lambda e: self._select_input(self.input_var.get().strip()))
         ttk.Button(file_frame, text="Browse...", command=self._browse_input).grid(
             row=0, column=2, padx=5)
 
@@ -145,6 +242,7 @@ class ConverterGUI:
         # Output MSU
         ttk.Label(file_frame, text="Output MSU:").grid(row=2, column=0, sticky=tk.W, padx=5)
         self.output_var = tk.StringVar()
+        self._suggested_output = ""
         output_entry = ttk.Entry(file_frame, textvariable=self.output_var, width=60)
         output_entry.grid(row=2, column=1, sticky=tk.EW, padx=5)
         ttk.Button(file_frame, text="Browse...", command=self._browse_output).grid(
@@ -154,7 +252,7 @@ class ConverterGUI:
 
         # --- Settings ---
         settings_frame = ttk.LabelFrame(main_frame, text="Settings", padding=5)
-        settings_frame.pack(fill=tk.X, pady=(0, 5))
+        settings_frame.grid(row=1, column=0, sticky="nsew", pady=(0, 5))
 
         # Row 1
         ttk.Label(settings_frame, text="Workers:").grid(row=0, column=0, sticky=tk.W, padx=5)
@@ -165,7 +263,8 @@ class ConverterGUI:
 
         self.deinterlace_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(settings_frame, text="Deinterlace",
-                        variable=self.deinterlace_var).grid(row=0, column=2, padx=15)
+                        variable=self.deinterlace_var, command=self._queue_preview).grid(
+                            row=0, column=2, padx=5)
 
         # Scale mode: controls how source video is fitted to 256x160.
         # This is a global pipeline setting (not per-segment) because aspect
@@ -184,7 +283,7 @@ class ConverterGUI:
                                    values=["Stretch", "Fit", "Crop"],
                                    state='readonly', width=8)
         scale_combo.grid(row=0, column=4, sticky=tk.W, padx=5)
-        scale_combo.bind('<<ComboboxSelected>>', lambda e: self._on_scale_changed())
+        scale_combo.bind('<<ComboboxSelected>>', lambda e: self._queue_preview())
 
         # Aspect ratio override: tells ffmpeg to treat the source as this AR
         # before applying fit/crop. Useful when source metadata is wrong or
@@ -206,31 +305,30 @@ class ConverterGUI:
         # Row 2: Time range
         ttk.Label(settings_frame, text="Start (sec):").grid(row=1, column=0, sticky=tk.W, padx=5)
         self.start_var = tk.StringVar(value="")
-        ttk.Entry(settings_frame, textvariable=self.start_var, width=8).grid(
-            row=1, column=1, sticky=tk.W, padx=5)
+        start_entry = ttk.Entry(settings_frame, textvariable=self.start_var, width=8)
+        start_entry.grid(row=1, column=1, sticky=tk.W, padx=5)
 
         ttk.Label(settings_frame, text="Duration (sec):").grid(row=1, column=2, sticky=tk.W, padx=5)
         self.duration_var = tk.StringVar(value="")
-        ttk.Entry(settings_frame, textvariable=self.duration_var, width=8).grid(
-            row=1, column=3, sticky=tk.W, padx=5)
+        duration_entry = ttk.Entry(settings_frame, textvariable=self.duration_var, width=8)
+        duration_entry.grid(row=1, column=3, sticky=tk.W, padx=5)
+        for entry in (start_entry, duration_entry):
+            entry.bind('<Return>', lambda e: self._queue_preview())
+            entry.bind('<FocusOut>', lambda e: self._queue_preview())
 
-        ttk.Label(settings_frame, text="FPS:").grid(row=1, column=4, sticky=tk.W, padx=5)
-        self.fps_var = tk.IntVar(value=24)
-        ttk.Spinbox(settings_frame, from_=1, to=60,
-                     textvariable=self.fps_var, width=5).grid(
-            row=1, column=5, sticky=tk.W, padx=5)
+        ttk.Label(settings_frame, text=f"{TARGET_FPS_FLOAT:.3f} fps (ROM)").grid(
+            row=1, column=4, columnspan=3, sticky=tk.W, padx=5)
 
         # Row 3: Quality controls
         dither_label = ttk.Label(settings_frame, text="Dithering:")
         dither_label.grid(row=2, column=0, sticky=tk.W, padx=5)
         Tooltip(dither_label,
-                "How color quantization error is handled.\n"
-                "None: direct nearest-color, flat banding on gradients.\n"
-                "Floyd-Steinberg: error diffusion, smooth gradients (default).\n"
-                "Ordered (Bayer): threshold stipple pattern, retro look.")
-        self.dither_var = tk.StringVar(value="Floyd-Steinberg")
+                "None preserves clean edges and flat colors.\n"
+                "Floyd-Steinberg diffuses errors across gradients.\n"
+                "Ordered uses a fixed Bayer pattern.")
+        self.dither_var = tk.StringVar(value=DITHER_LABELS[DEFAULT_DITHER])
         dither_combo = ttk.Combobox(settings_frame, textvariable=self.dither_var,
-                                    values=["None", "Floyd-Steinberg", "Ordered (Bayer)"],
+                                    values=list(DITHER_LABELS.values()),
                                     state='readonly', width=16)
         dither_combo.grid(row=2, column=1, sticky=tk.W, padx=5)
         dither_combo.bind('<<ComboboxSelected>>', lambda e: self._on_quality_changed())
@@ -238,11 +336,10 @@ class ConverterGUI:
         tiles_label = ttk.Label(settings_frame, text="Max Tiles:")
         tiles_label.grid(row=2, column=2, sticky=tk.W, padx=5)
         Tooltip(tiles_label,
-                "Maximum unique 8x8 tiles per frame (VRAM limit).\n"
-                "384 = full quality. Lower values force more tile\n"
-                "merging, increasing blockiness but saving VRAM.")
-        self.max_tiles_var = tk.IntVar(value=MAX_TILES)
-        max_tiles_spin = ttk.Spinbox(settings_frame, from_=1, to=384,
+                f"Allow up to {MAX_TILES} unique 8×8 tiles per frame.\n"
+                "Lower limits merge more tiles and can add visible blocks.")
+        self.max_tiles_var = tk.StringVar(value=str(MAX_TILES))
+        max_tiles_spin = ttk.Spinbox(settings_frame, from_=1, to=MAX_TILES,
                                      textvariable=self.max_tiles_var, width=5)
         max_tiles_spin.grid(row=2, column=3, sticky=tk.W, padx=5)
         self.max_tiles_var.trace_add('write', lambda *_: self._on_quality_changed())
@@ -250,12 +347,11 @@ class ConverterGUI:
         palettes_label = ttk.Label(settings_frame, text="Palettes:")
         palettes_label.grid(row=2, column=4, sticky=tk.W, padx=5)
         Tooltip(palettes_label,
-                "Number of 16-color sub-palettes per frame.\n"
-                "2 = 32 colors max (default). 1 = 16 colors,\n"
-                "more color banding but simpler palette.")
-        self.palettes_var = tk.StringVar(value="2")
+                f"Each tile uses one of up to {MAX_PALETTES} palettes.\n"
+                "Each palette has 15 visible colors and a transparent entry.")
+        self.palettes_var = tk.StringVar(value=str(MAX_PALETTES))
         palettes_combo = ttk.Combobox(settings_frame, textvariable=self.palettes_var,
-                                      values=["1", "2"],
+                                      values=list(range(1, MAX_PALETTES + 1)),
                                       state='readonly', width=5)
         palettes_combo.grid(row=2, column=5, sticky=tk.W, padx=5)
         palettes_combo.bind('<<ComboboxSelected>>', lambda e: self._on_quality_changed())
@@ -267,9 +363,9 @@ class ConverterGUI:
                 "Built-in: pure Python/NumPy (default).\n"
                 "SuperFamiconv: external tool by Optiroc.\n"
                 "  Requires superfamiconv in PATH.")
-        self.engine_var = tk.StringVar(value="Built-in")
+        self.engine_var = tk.StringVar(value=ENGINE_LABELS[DEFAULT_ENGINE])
         engine_combo = ttk.Combobox(settings_frame, textvariable=self.engine_var,
-                                    values=["Built-in", "SuperFamiconv"],
+                                    values=list(ENGINE_LABELS.values()),
                                     state='readonly', width=16)
         engine_combo.grid(row=3, column=1, sticky=tk.W, padx=5)
         engine_combo.bind('<<ComboboxSelected>>', lambda e: self._on_quality_changed())
@@ -288,16 +384,25 @@ class ConverterGUI:
         shared_pal_cb = ttk.Checkbutton(settings_frame, text="Shared Palette",
                                          variable=self.shared_palette_var,
                                          command=self._on_quality_changed)
-        shared_pal_cb.grid(row=3, column=3, columnspan=2, sticky=tk.W, padx=5)
+        shared_pal_cb.grid(row=3, column=3, sticky=tk.W, padx=5)
         Tooltip(shared_pal_cb,
-                "Compute one palette from sampled frames and reuse\n"
-                "it for all frames in this segment. Reduces dither\n"
-                "'swimming' between frames. Only used during full\n"
-                "conversion (not single-frame preview).")
+                "Reuse one palette per segment to keep colors stable.\n"
+                "Preview samples the segment using the built-in encoder.")
+
+        ttk.Label(settings_frame, text="Method:").grid(row=3, column=4, sticky=tk.W, padx=5)
+        self.palette_method_var = tk.StringVar(value=PALETTE_LABELS[DEFAULT_PALETTE_METHOD])
+        method_combo = ttk.Combobox(settings_frame, textvariable=self.palette_method_var,
+                                    values=list(PALETTE_LABELS.values()),
+                                    state='readonly', width=11)
+        method_combo.grid(row=3, column=5, columnspan=2, sticky=tk.W, padx=5)
+        method_combo.bind('<<ComboboxSelected>>', lambda e: self._on_quality_changed())
+        Tooltip(method_combo,
+                "Built-in palette selection. Tile-aware fits colors to 8×8 tiles.\n"
+                "K-means uses the older clustering method.")
 
         # --- Preview panels ---
         preview_frame = ttk.LabelFrame(main_frame, text="Preview", padding=5)
-        preview_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 5))
+        preview_frame.grid(row=2, column=0, sticky="nsew", pady=(0, 5))
 
         # Source preview
         src_frame = ttk.Frame(preview_frame)
@@ -317,7 +422,7 @@ class ConverterGUI:
 
         # --- Preview scrubber ---
         scrubber_frame = ttk.Frame(main_frame)
-        scrubber_frame.pack(fill=tk.X, pady=(0, 5))
+        scrubber_frame.grid(row=3, column=0, sticky="nsew", pady=(0, 5))
 
         self.scrub_var = tk.DoubleVar(value=0.0)
         self.scrub_scale = ttk.Scale(scrubber_frame, from_=0.0, to=1.0,
@@ -340,7 +445,7 @@ class ConverterGUI:
 
         # --- Segments ---
         seg_frame = ttk.LabelFrame(main_frame, text="Segments", padding=5)
-        seg_frame.pack(fill=tk.X, pady=(0, 5))
+        seg_frame.grid(row=4, column=0, sticky="nsew", pady=(0, 5))
 
         self.seg_canvas = tk.Canvas(seg_frame, height=24, bg='#2b2b2b',
                                     highlightthickness=0)
@@ -365,12 +470,18 @@ class ConverterGUI:
                 "Delete the selected segment, merging it\n"
                 "into its left neighbor.")
 
+        self.save_seg_btn = ttk.Button(seg_btn_frame, text="Save JSON",
+                                       command=self._save_segments, state=tk.DISABLED)
+        self.save_seg_btn.pack(side=tk.RIGHT)
+        self.load_seg_btn = ttk.Button(seg_btn_frame, text="Load JSON",
+                                       command=self._load_segments, state=tk.DISABLED)
+        self.load_seg_btn.pack(side=tk.RIGHT, padx=5)
         self.seg_info_label = ttk.Label(seg_btn_frame, text="No segments")
         self.seg_info_label.pack(side=tk.LEFT, padx=(10, 0))
 
         # --- Progress ---
         progress_frame = ttk.Frame(main_frame)
-        progress_frame.pack(fill=tk.X, pady=(0, 5))
+        progress_frame.grid(row=5, column=0, sticky="nsew", pady=(0, 5))
 
         self.phase_label = ttk.Label(progress_frame, text="Ready")
         self.phase_label.pack(fill=tk.X)
@@ -385,7 +496,7 @@ class ConverterGUI:
 
         # --- Buttons ---
         button_frame = ttk.Frame(main_frame)
-        button_frame.pack(fill=tk.X, pady=(0, 5))
+        button_frame.grid(row=6, column=0, sticky="nsew", pady=(0, 5))
 
         self.convert_btn = ttk.Button(button_frame, text="Convert",
                                       command=self._start_conversion)
@@ -397,9 +508,9 @@ class ConverterGUI:
 
         # --- Log ---
         log_frame = ttk.LabelFrame(main_frame, text="Log", padding=5)
-        log_frame.pack(fill=tk.BOTH, expand=True)
+        log_frame.grid(row=7, column=0, sticky="nsew", pady=(0, 5))
 
-        self.log_text = scrolledtext.ScrolledText(log_frame, height=8, state='disabled',
+        self.log_text = scrolledtext.ScrolledText(log_frame, height=3, state='disabled',
                                                   font=('Consolas', 9))
         self.log_text.pack(fill=tk.BOTH, expand=True)
 
@@ -418,27 +529,34 @@ class ConverterGUI:
         ]
         path = filedialog.askopenfilename(title="Select Input Video", filetypes=filetypes)
         if path:
-            self.input_var.set(path)
-            # Auto-fill output: SNESVideoPlayer.msu in same directory as input
-            # so filenames match the ROM and it "just works"
-            if not self.output_var.get():
-                self.output_var.set(
-                    os.path.join(os.path.dirname(path), 'SNESVideoPlayer.msu'))
+            self._select_input(path)
 
-            # Show video info and populate settings
-            ffmpeg = find_ffmpeg()
-            info = get_video_info(path, ffmpeg)
-            if info:
-                self._log(f"Video: {info['width']}x{info['height']} "
-                          f"@ {info['fps']:.2f}fps, "
-                          f"{info['duration_s']:.1f}s "
-                          f"(~{info['num_frames']} output frames)")
-
-                # Auto-populate start and duration
-                self.start_var.set("0")
-                self.duration_var.set(f"{info['duration_s']:.1f}")
-
-                self._setup_scrubber(path, info['duration_s'])
+    def _select_input(self, path):
+        """Use the source name by default, while keeping an explicit output path."""
+        if not path or path == self._video_path or not os.path.isfile(path):
+            return
+        self.input_var.set(path)
+        if self.output_var.get() in ('', self._suggested_output):
+            self._suggested_output = os.path.splitext(path)[0] + '.msu'
+            self.output_var.set(self._suggested_output)
+        self._stop_clip()
+        self._video_path = None
+        self._segment_list = None
+        self.start_var.set("0")
+        self.duration_var.set("")
+        info = get_video_info(path, find_ffmpeg())
+        if not info:
+            self._log("Preview unavailable. Check ffprobe and the input file.")
+            for widget in (self.scrub_scale, self.clip_btn, self.split_btn, self.delete_seg_btn,
+                           self.load_seg_btn, self.save_seg_btn):
+                widget.configure(state=tk.DISABLED)
+            self._redraw_seg_canvas()
+            self._update_seg_info()
+            return
+        self._log(f"Video: {info['width']}x{info['height']} "
+                  f"@ {info['fps']:.2f}fps, {info['duration_s']:.1f}s "
+                  f"(~{info['num_frames']} output frames)")
+        self._setup_scrubber(path, info['duration_s'])
 
     def _browse_output(self):
         """Open file dialog for output MSU file."""
@@ -500,25 +618,7 @@ class ConverterGUI:
         self.status_label.configure(text="")
 
         self._log(f"Downloaded: {path}")
-        self.input_var.set(path)
-
-        # Auto-fill output in same directory
-        if not self.output_var.get():
-            self.output_var.set(
-                os.path.join(os.path.dirname(path), 'SNESVideoPlayer.msu'))
-
-        # Show video info and preview
-        ffmpeg = find_ffmpeg()
-        info = get_video_info(path, ffmpeg)
-        if info:
-            self._log(f"Video: {info['width']}x{info['height']} "
-                      f"@ {info['fps']:.2f}fps, "
-                      f"{info['duration_s']:.1f}s "
-                      f"(~{info['num_frames']} output frames)")
-            self.start_var.set("0")
-            self.duration_var.set(f"{info['duration_s']:.1f}")
-
-            self._setup_scrubber(path, info['duration_s'])
+        self._select_input(path)
 
     def _on_download_error(self, message):
         """Handle download failure."""
@@ -533,7 +633,7 @@ class ConverterGUI:
 
     def _display_on_canvas(self, canvas, pil_img, photo_attr):
         """Scale a PIL image to fit the canvas and display it centered."""
-        from PIL import Image, ImageTk
+        from PIL import ImageTk
 
         cw = canvas.winfo_width()
         ch = canvas.winfo_height()
@@ -556,22 +656,44 @@ class ConverterGUI:
         canvas.delete("all")
         canvas.create_image(cw // 2, ch // 2, image=photo)
 
-    def _get_dither_method(self):
-        """Map GUI dither display string to engine constant."""
-        mapping = {
-            "None": DITHER_NONE,
-            "Floyd-Steinberg": DITHER_FLOYD_STEINBERG,
-            "Ordered (Bayer)": DITHER_ORDERED,
-        }
-        return mapping.get(self.dither_var.get(), DEFAULT_DITHER)
+    def _quality_options(self):
+        """Read widget values once on the Tk thread."""
+        try:
+            max_tiles = int(self.max_tiles_var.get())
+        except ValueError:
+            max_tiles = 0
+        if not 1 <= max_tiles <= MAX_TILES:
+            raise ValueError(f"Max tiles must be between 1 and {MAX_TILES}")
+        return dict(
+            dither_method=next(k for k, v in DITHER_LABELS.items() if v == self.dither_var.get()),
+            engine=next(k for k, v in ENGINE_LABELS.items() if v == self.engine_var.get()),
+            palette_method=next(k for k, v in PALETTE_LABELS.items()
+                                if v == self.palette_method_var.get()),
+            grayscale=self.grayscale_var.get(),
+            shared_palette=self.shared_palette_var.get(),
+            num_palettes=int(self.palettes_var.get()),
+            max_tiles=max_tiles,
+        )
 
-    def _get_engine(self):
-        """Map GUI engine display string to engine constant."""
-        mapping = {
-            "Built-in": ENGINE_BUILTIN,
-            "SuperFamiconv": ENGINE_SUPERFAMICONV,
-        }
-        return mapping.get(self.engine_var.get(), DEFAULT_ENGINE)
+    def _extraction_options(self):
+        return dict(scale_mode=self._get_scale_mode(), aspect_ratio=self._get_aspect_ratio(),
+                    deinterlace=self.deinterlace_var.get())
+
+    def _time_range(self):
+        start = float(self.start_var.get().strip() or 0)
+        value = self.duration_var.get().strip()
+        duration = float(value) if value else None
+        if not math.isfinite(start) or start < 0:
+            raise ValueError("Start time must be zero or greater")
+        if duration is not None and (not math.isfinite(duration) or duration <= 0):
+            raise ValueError("Duration must be positive")
+        return start, duration
+
+    def _workers(self):
+        workers = self.workers_var.get()
+        if workers < 1:
+            raise ValueError("Workers must be positive")
+        return workers
 
     def _get_scale_mode(self):
         """Map GUI scale mode display string to frame_extract constant.
@@ -596,50 +718,23 @@ class ConverterGUI:
         return val if val else None
 
     def _on_scale_changed(self):
-        """Handle scale mode or aspect ratio changes.
-
-        Unlike _on_quality_changed() (which only re-converts the cached preview
-        PNG with new tile/dither settings), this must re-extract the frame from
-        the source video because scale mode changes the actual pixel content
-        (different cropping, padding, or stretching).
-        """
-        # Auto-switch to Fit when user enters an aspect ratio while on Stretch.
-        # Stretch mode ignores AR override (it forces exact WxH regardless),
-        # so keeping Stretch would make the AR entry appear broken.
-        if self.aspect_ratio_var.get().strip() and self.scale_mode_var.get() == "Stretch":
+        """Apply an aspect ratio override with a mode that can use it."""
+        if self._get_aspect_ratio() and self.scale_mode_var.get() == "Stretch":
             self.scale_mode_var.set("Fit")
-
-        # Re-extract the preview frame with the new scale/AR settings
-        if self._video_path and not self.is_converting:
-            seek_time = self.scrub_var.get()
-            ffmpeg = find_ffmpeg()
-            self._show_preview_frame(self._video_path, ffmpeg, seek_time)
+        self._queue_preview()
 
     def _on_quality_changed(self):
-        """Re-convert the cached preview frame when quality settings change."""
-        if self._updating_controls:
+        """Keep the selected segment in sync with the editing controls."""
+        if self._updating_controls or not self._segment_list:
             return
-
-        # Write current widget values into the selected segment
-        if self._segment_list and 0 <= self._selected_segment_idx < len(self._segment_list):
-            seg = self._segment_list.segments[self._selected_segment_idx]
-            seg.dither_method = self._get_dither_method()
-            seg.engine = self._get_engine()
-            seg.grayscale = self.grayscale_var.get()
-            seg.shared_palette = self.shared_palette_var.get()
-            try:
-                seg.num_palettes = int(self.palettes_var.get())
-            except (ValueError, tk.TclError):
-                pass
-            try:
-                seg.max_tiles = self.max_tiles_var.get()
-            except (ValueError, tk.TclError):
-                pass
-            self._redraw_seg_canvas()
-
-        if self._preview_timer is not None:
-            self.root.after_cancel(self._preview_timer)
-        self._preview_timer = self.root.after(300, self._reconvert_preview)
+        try:
+            options = self._quality_options()
+        except ValueError:
+            return  # The user can clear the spinbox temporarily while typing.
+        entries = self._segment_list.segments
+        idx = self._selected_segment_idx
+        entries[idx] = replace(entries[idx], **options)
+        self._queue_preview()
 
     def _setup_scrubber(self, video_path, duration):
         """Configure the scrubber for a loaded video and seek to the middle."""
@@ -653,23 +748,19 @@ class ConverterGUI:
         self.scrub_label.configure(
             text=f"{self._fmt_time(mid)} / {self._fmt_time(duration)}")
 
-        # Initialize segments with a single segment using current widget settings
-        self._segment_list = SegmentList.create_default(
-            duration,
-            dither_method=self._get_dither_method(),
-            engine=self._get_engine(),
-            num_palettes=int(self.palettes_var.get()),
-            max_tiles=self.max_tiles_var.get(),
-        )
+        try:
+            quality = self._quality_options()
+        except ValueError:
+            self.max_tiles_var.set(str(MAX_TILES))
+            quality = self._quality_options()
+        self._segment_list = SegmentList.create_default(duration, **quality)
         self._selected_segment_idx = 0
         self.split_btn.configure(state=tk.NORMAL)
-        self.delete_seg_btn.configure(state=tk.DISABLED)
+        self.load_seg_btn.configure(state=tk.NORMAL)
+        self.save_seg_btn.configure(state=tk.NORMAL)
         self._redraw_seg_canvas()
         self._update_seg_info()
-
-        # Show the initial preview at the midpoint
-        ffmpeg = find_ffmpeg()
-        self._show_preview_frame(video_path, ffmpeg, mid)
+        self._queue_preview()
 
     def _on_scrub(self, value):
         """Handle scrubber slider movement with debounce."""
@@ -686,21 +777,13 @@ class ConverterGUI:
                 self._redraw_seg_canvas()
                 self._update_seg_info()
 
-        if self._scrub_timer is not None:
-            self.root.after_cancel(self._scrub_timer)
-        self._scrub_timer = self.root.after(250, self._scrub_seek)
+        self._queue_preview()
 
-    def _scrub_seek(self):
-        """Extract and preview the frame at the current scrubber position."""
-        self._scrub_timer = None
-        if not self._video_path or self.is_converting:
-            return
-        # Stop any running clip when the user scrubs
-        if self._clip_playing or self._clip_cancel is not None:
-            self._stop_clip()
-        seek_time = self.scrub_var.get()
-        ffmpeg = find_ffmpeg()
-        self._show_preview_frame(self._video_path, ffmpeg, seek_time)
+    def _queue_preview(self):
+        """Debounce edits and invalidate results from earlier preview requests."""
+        self._stop_clip()
+        if self._video_path and not self.is_converting:
+            self._preview_timer = self.root.after(250, self._start_preview)
 
     @staticmethod
     def _fmt_time(seconds):
@@ -713,195 +796,103 @@ class ConverterGUI:
         return f"{m}:{sec:02d}"
 
     def _toggle_clip(self):
-        """Start or stop the animated preview clip."""
-        if self._clip_playing or self._clip_cancel is not None:
+        if self._clip_playing:
             self._stop_clip()
         else:
-            self._start_clip()
+            self._start_preview(clip=True)
 
-    def _start_clip(self):
-        """Render a short clip from the scrubber position and play it back."""
-        if not self._video_path or self.is_converting:
+    def _start_preview(self, clip=False):
+        """Take a snapshot so background workers never read Tk variables."""
+        self._stop_clip()
+        if not self._video_path or not self._segment_list or self.is_converting:
             return
-
-        CLIP_SECONDS = 2.0
-        seek = self.scrub_var.get()
-        # Clamp duration so we don't go past the end
-        clip_dur = min(CLIP_SECONDS, max(0.1, self._video_duration - seek))
-
-        # Capture fallback settings from widgets
         try:
-            fb_num_palettes = int(self.palettes_var.get())
-            fb_max_tiles = self.max_tiles_var.get()
-        except (ValueError, tk.TclError):
+            trim_start, duration = self._time_range()
+            workers = self._workers()
+        except (ValueError, tk.TclError) as exc:
+            self._log(f"Invalid preview settings. {exc}")
             return
-        fb_dither_method = self._get_dither_method()
-        fb_engine = self._get_engine()
-        workers = self.workers_var.get()
-        video_path = self._video_path
-        ffmpeg = find_ffmpeg()
-        fps = self.fps_var.get()
-        segment_list = self._segment_list  # capture for thread
-        # Capture scale settings for the render thread — these are global
-        # pipeline settings that affect how ffmpeg extracts frames
-        scale_mode = self._get_scale_mode()
-        aspect_ratio = self._get_aspect_ratio()
+        trim_end = self._video_duration
+        if duration is not None:
+            trim_end = min(trim_end, trim_start + duration)
+        video = self._video_path
+        seek = min(self.scrub_var.get(), max(0.0, self._video_duration - 1 / TARGET_FPS_FLOAT))
+        segments = deepcopy(self._segment_list)
+        options = dict(self._extraction_options(), ffmpeg=find_ffmpeg())
+        cancel = self._preview_cancel = threading.Event()
+        if clip:
+            self._clip_playing = True
+            self.clip_btn.configure(text="Stop")
+            self.phase_label.configure(text="Rendering preview clip...")
+            self.progress_var.set(0.0)
 
-        cancel = threading.Event()
-        self._clip_cancel = cancel
-        self._clip_frames = []
-        self._clip_playing = False
-        self.clip_btn.configure(text="Stop")
-        self.phase_label.configure(text="Rendering preview clip...")
-        self.progress_var.set(0.0)
+        def report(done, total):
+            def update():
+                if not cancel.is_set():
+                    self.progress_var.set(done / total)
+                    self.status_label.configure(text=f"Rendering clip {done}/{total}")
+            self.root.after(0, update)
 
-        def _render():
-            import tempfile
-            import shutil
-            from frame_extract import extract_frames, get_extracted_frames
-            from tile_convert import convert_frame_to_bytes
-            from concurrent.futures import ThreadPoolExecutor, as_completed
+        def finish(frames, error):
+            if cancel.is_set():
+                return
+            self._preview_cancel = None
+            if error:
+                self._stop_clip()
+                self._log(f"Preview failed. {error}")
+            elif clip:
+                self._clip_frames = frames
+                self._clip_start = time.monotonic()
+                self.phase_label.configure(text="Playing preview clip")
+                self.progress_var.set(0.0)
+                self.status_label.configure(text="")
+                self._clip_tick()
+            elif frames:
+                self._display_pair(*frames[0])
 
-            tmp = tempfile.mkdtemp(prefix='snes_vp_clip_')
+        def render():
             try:
-                # Phase 1: extract frames
-                self.root.after(0, self.status_label.configure,
-                                {'text': 'Extracting clip frames...'})
-                extract_frames(video_path, tmp, ffmpeg=ffmpeg,
-                               start_time=seek, duration=clip_dur,
-                               scale_mode=scale_mode, aspect_ratio=aspect_ratio)
-                if cancel.is_set():
-                    return
+                frames = _render_preview(video, seek, segments, options, trim_start,
+                                         trim_end, clip, workers, cancel, report)
+            except Exception as exc:
+                self.root.after(0, finish, [], str(exc))
+            else:
+                self.root.after(0, finish, frames, None)
 
-                frame_paths = get_extracted_frames(tmp)
-                total = len(frame_paths)
-                if total == 0:
-                    return
+        threading.Thread(target=render, daemon=True).start()
 
-                # Phase 2: convert each frame in parallel, collect PIL images
-                from PIL import Image
-                results = [None] * total  # (src_pil, snes_pil) per index
-                done = [0]  # mutable counter for closure
+    def _display_pair(self, source, snes):
+        self._display_on_canvas(self.src_canvas, source, 'src_photo')
+        self._display_on_canvas(self.snes_canvas, snes, 'snes_photo')
 
-                def convert_one(idx, png_path):
-                    if cancel.is_set():
-                        return idx, None, None
-                    # Look up per-frame segment settings
-                    if segment_list:
-                        frame_time = seek + idx / fps
-                        seg = segment_list.settings_for_time(frame_time)
-                        if seg:
-                            f_np, f_mt = seg.num_palettes, seg.max_tiles
-                            f_dm, f_en = seg.dither_method, seg.engine
-                        else:
-                            f_np, f_mt = fb_num_palettes, fb_max_tiles
-                            f_dm, f_en = fb_dither_method, fb_engine
-                    else:
-                        f_np, f_mt = fb_num_palettes, fb_max_tiles
-                        f_dm, f_en = fb_dither_method, fb_engine
-                    src = Image.open(png_path).copy()
-                    tiles, tilemap, palette = convert_frame_to_bytes(
-                        png_path, num_palettes=f_np,
-                        max_tiles=f_mt, dither_method=f_dm,
-                        engine=f_en)
-                    snes = reconstruct_to_pil(tiles, tilemap, palette, 256, 160)
-                    return idx, src, snes
+    def _clip_tick(self):
+        """Schedule against elapsed time to avoid drift from drawing and rounding."""
+        if not self._clip_playing or not self._clip_frames:
+            return
+        frame = int((time.monotonic() - self._clip_start) * TARGET_FPS_FLOAT)
+        self._display_pair(*self._clip_frames[frame % len(self._clip_frames)])
+        next_tick = self._clip_start + (frame + 1) / TARGET_FPS_FLOAT
+        delay = max(1, math.ceil(1000 * (next_tick - time.monotonic())))
+        self._clip_timer = self.root.after(delay, self._clip_tick)
 
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    futures = {pool.submit(convert_one, i, p): i
-                               for i, p in enumerate(frame_paths)}
-                    for future in as_completed(futures):
-                        if cancel.is_set():
-                            pool.shutdown(wait=False, cancel_futures=True)
-                            return
-                        idx, src, snes = future.result()
-                        if src is not None:
-                            results[idx] = (src, snes)
-                        done[0] += 1
-                        pct = done[0] / total
-                        self.root.after(0, self._clip_render_progress,
-                                        done[0], total, pct)
-
-                if cancel.is_set():
-                    return
-
-                # Filter out any None entries
-                frames = [r for r in results if r is not None]
-                if frames:
-                    self.root.after(0, self._clip_play, frames)
-
-            except Exception as e:
-                self.root.after(0, self._log,
-                                f"Clip render failed: {e}")
-            finally:
-                try:
-                    shutil.rmtree(tmp)
-                except OSError:
-                    pass
-                self.root.after(0, self._clip_render_done)
-
-        threading.Thread(target=_render, daemon=True).start()
-
-    def _clip_render_progress(self, done, total, pct):
-        """Update progress bar during clip rendering."""
-        self.progress_var.set(pct)
-        self.status_label.configure(text=f"Rendering clip: {done}/{total} frames")
-
-    def _clip_render_done(self):
-        """Clean up after clip render thread finishes."""
-        if not self._clip_playing:
-            # Render finished without starting playback (cancelled or error)
-            self._clip_cancel = None
+    def _stop_clip(self):
+        """Discard pending stills or clips without resetting conversion progress."""
+        if self._preview_timer is not None:
+            self.root.after_cancel(self._preview_timer)
+            self._preview_timer = None
+        if self._preview_cancel is not None:
+            self._preview_cancel.set()
+            self._preview_cancel = None
+        if self._clip_timer is not None:
+            self.root.after_cancel(self._clip_timer)
+            self._clip_timer = None
+        if self._clip_playing:
+            self._clip_playing = False
+            self._clip_frames = []
             self.clip_btn.configure(text="Preview Clip")
             self.phase_label.configure(text="Ready")
             self.progress_var.set(0.0)
             self.status_label.configure(text="")
-
-    def _clip_play(self, frames):
-        """Start animation playback of rendered clip frames."""
-        self._clip_frames = frames
-        self._clip_frame_idx = 0
-        self._clip_playing = True
-        self._clip_cancel = None
-        self.phase_label.configure(text="Playing preview clip")
-        self.progress_var.set(0.0)
-        self.status_label.configure(text="")
-        self._clip_tick()
-
-    def _clip_tick(self):
-        """Display the next animation frame and schedule the next tick."""
-        if not self._clip_playing or not self._clip_frames:
-            return
-
-        idx = self._clip_frame_idx
-        src_pil, snes_pil = self._clip_frames[idx]
-        self._display_on_canvas(self.src_canvas, src_pil, 'src_photo')
-        self._display_on_canvas(self.snes_canvas, snes_pil, 'snes_photo')
-
-        self._clip_frame_idx = (idx + 1) % len(self._clip_frames)
-
-        # Schedule next frame (~24fps = 42ms)
-        self._clip_timer = self.root.after(42, self._clip_tick)
-
-    def _stop_clip(self):
-        """Stop clip rendering or playback."""
-        # Signal render thread to abort
-        if self._clip_cancel is not None:
-            self._clip_cancel.set()
-            self._clip_cancel = None
-
-        # Stop animation loop
-        self._clip_playing = False
-        if self._clip_timer is not None:
-            self.root.after_cancel(self._clip_timer)
-            self._clip_timer = None
-
-        self._clip_frames = []
-        self._clip_frame_idx = 0
-        self.clip_btn.configure(text="Preview Clip")
-        self.phase_label.configure(text="Ready")
-        self.progress_var.set(0.0)
-        self.status_label.configure(text="")
 
     # --- Segment canvas and controls ---
 
@@ -970,12 +961,42 @@ class ConverterGUI:
         total_dur = self._video_duration or 1.0
         click_time = event.x / cw * total_dur
 
-        new_idx = self._segment_list.segment_index_for_time(click_time)
-        if new_idx != self._selected_segment_idx:
-            self._selected_segment_idx = new_idx
-            self._load_segment_to_controls()
-            self._redraw_seg_canvas()
-            self._update_seg_info()
+        self.scrub_var.set(click_time)
+        self._on_scrub(click_time)
+
+    def _save_segments(self):
+        if not self._segment_list:
+            return
+        path = filedialog.asksaveasfilename(title="Save Segment Settings",
+                                            defaultextension='.json',
+                                            filetypes=[("JSON files", "*.json")])
+        if path:
+            try:
+                self._quality_options()  # Reject an invalid tile limit before writing.
+                with open(path, 'w', encoding='utf-8') as stream:
+                    stream.write(self._segment_list.to_json())
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Cannot save segments", str(exc))
+
+    def _load_segments(self):
+        path = filedialog.askopenfilename(title="Load Segment Settings",
+                                           filetypes=[("JSON files", "*.json")])
+        if not path:
+            return
+        try:
+            segments = SegmentList.from_json_file(path)
+            if segments.segments[0].start_time != 0:
+                raise ValueError("The first segment must start at 0 seconds")
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Cannot load segments", str(exc))
+            return
+        segments.update_duration(self._video_duration)
+        self._segment_list = segments
+        self._selected_segment_idx = segments.segment_index_for_time(self.scrub_var.get())
+        self._load_segment_to_controls()
+        self._redraw_seg_canvas()
+        self._update_seg_info()
+        self._queue_preview()
 
     def _load_segment_to_controls(self):
         """Load the selected segment's settings into the quality widgets."""
@@ -986,28 +1007,11 @@ class ConverterGUI:
 
         self._updating_controls = True
         try:
-            # Dithering
-            dither_map = {
-                'none': 'None',
-                'floyd-steinberg': 'Floyd-Steinberg',
-                'ordered': 'Ordered (Bayer)',
-            }
-            self.dither_var.set(dither_map.get(seg.dither_method, 'Floyd-Steinberg'))
-
-            # Max tiles
-            self.max_tiles_var.set(seg.max_tiles)
-
-            # Palettes
+            self.dither_var.set(DITHER_LABELS[seg.dither_method])
+            self.palette_method_var.set(PALETTE_LABELS[seg.palette_method])
+            self.max_tiles_var.set(str(seg.max_tiles))
             self.palettes_var.set(str(seg.num_palettes))
-
-            # Engine
-            engine_map = {
-                'builtin': 'Built-in',
-                'superfamiconv': 'SuperFamiconv',
-            }
-            self.engine_var.set(engine_map.get(seg.engine, 'Built-in'))
-
-            # Grayscale / Shared palette
+            self.engine_var.set(ENGINE_LABELS[seg.engine])
             self.grayscale_var.set(seg.grayscale)
             self.shared_palette_var.set(seg.shared_palette)
         finally:
@@ -1029,6 +1033,7 @@ class ConverterGUI:
         self._load_segment_to_controls()
         self._redraw_seg_canvas()
         self._update_seg_info()
+        self._queue_preview()
         self._log(f"Split at {self._fmt_time(split_time)} "
                   f"({len(self._segment_list)} segments)")
 
@@ -1049,77 +1054,6 @@ class ConverterGUI:
         self._update_seg_info()
         self._on_quality_changed()  # trigger preview re-conversion
         self._log(f"Deleted segment ({len(self._segment_list)} segments remaining)")
-
-    def _reconvert_preview(self):
-        """Re-run SNES conversion on the cached preview frame with current settings."""
-        self._preview_timer = None
-        preview_path = self._preview_path
-        if not preview_path or not os.path.isfile(preview_path):
-            return
-        if self.is_converting:
-            return
-
-        # Use segment settings at scrubber position if available
-        if self._segment_list:
-            seek = self.scrub_var.get()
-            seg = self._segment_list.settings_for_time(seek)
-            if seg:
-                num_palettes = seg.num_palettes
-                max_tiles = seg.max_tiles
-                dither_method = seg.dither_method
-                engine = seg.engine
-                grayscale = seg.grayscale
-            else:
-                return
-        else:
-            try:
-                num_palettes = int(self.palettes_var.get())
-                max_tiles = self.max_tiles_var.get()
-            except (ValueError, tk.TclError):
-                return
-            dither_method = self._get_dither_method()
-            engine = self._get_engine()
-            grayscale = self.grayscale_var.get()
-
-        if max_tiles < 1 or max_tiles > 384:
-            return
-
-        def _convert():
-            try:
-                from tile_convert import convert_frame_to_bytes
-                tiles, tilemap, palette = convert_frame_to_bytes(
-                    preview_path,
-                    num_palettes=num_palettes,
-                    max_tiles=max_tiles,
-                    dither_method=dither_method,
-                    engine=engine,
-                    grayscale=grayscale)
-                pil_img = reconstruct_to_pil(tiles, tilemap, palette, 256, 160)
-                self.root.after(0, self._display_on_canvas,
-                                self.snes_canvas, pil_img, 'snes_photo')
-            except Exception:
-                pass
-
-        threading.Thread(target=_convert, daemon=True).start()
-
-    def _show_preview_frame(self, video_path, ffmpeg, seek_time):
-        """Extract and display a preview frame from the video, with SNES reconstruction."""
-        import tempfile
-        preview_path = os.path.join(tempfile.gettempdir(), 'snes_vp_preview.png')
-        try:
-            if extract_single_frame(video_path, preview_path, ffmpeg,
-                                    seek_time=seek_time,
-                                    scale_mode=self._get_scale_mode(),
-                                    aspect_ratio=self._get_aspect_ratio()):
-                from PIL import Image
-                img = Image.open(preview_path)
-                self._display_on_canvas(self.src_canvas, img, 'src_photo')
-                self._preview_path = preview_path
-
-                # Convert the preview frame with current quality settings
-                self._reconvert_preview()
-        except Exception:
-            pass
 
     def _log(self, message):
         """Add a message to the log widget."""
@@ -1143,46 +1077,23 @@ class ConverterGUI:
             messagebox.showerror("Error", f"Input file not found:\n{input_path}")
             return
 
-        # Parse optional time parameters
-        start_time = None
-        duration = None
         try:
-            if self.start_var.get().strip():
-                start_time = float(self.start_var.get().strip())
-        except ValueError:
-            messagebox.showerror("Error", "Invalid start time (must be a number in seconds).")
-            return
-        try:
-            if self.duration_var.get().strip():
-                duration = float(self.duration_var.get().strip())
-        except ValueError:
-            messagebox.showerror("Error", "Invalid duration (must be a number in seconds).")
+            start_time, duration = self._time_range()
+            # A manually edited input may point to a different video.
+            segments = deepcopy(self._segment_list) if input_path == self._video_path else None
+            self.pipeline = ConversionPipeline(
+                input_path, output_path,
+                workers=self._workers(), title=MSU_TITLE, fps=FPS,
+                start_time=start_time, duration=duration, segments=segments,
+                **self._quality_options(), **self._extraction_options())
+        except (ValueError, tk.TclError) as exc:
+            messagebox.showerror("Invalid conversion settings", str(exc))
             return
 
-        title = MSU_TITLE
-
+        self._stop_clip()
         self.is_converting = True
         self.convert_btn.configure(state=tk.DISABLED)
         self.cancel_btn.configure(state=tk.NORMAL)
-
-        self.pipeline = ConversionPipeline(
-            input_path, output_path,
-            workers=self.workers_var.get(),
-            title=title,
-            fps=self.fps_var.get(),
-            num_palettes=int(self.palettes_var.get()),
-            max_tiles=self.max_tiles_var.get(),
-            dither_method=self._get_dither_method(),
-            engine=self._get_engine(),
-            deinterlace=self.deinterlace_var.get(),
-            start_time=start_time,
-            duration=duration,
-            segments=self._segment_list,
-            # Scale mode and aspect ratio are global pipeline settings
-            # (not per-segment) — they affect ffmpeg frame extraction
-            scale_mode=self._get_scale_mode(),
-            aspect_ratio=self._get_aspect_ratio(),
-        )
 
         # Set up progress callbacks (thread-safe via root.after)
         self.pipeline.progress.on_progress = self._on_progress_threadsafe
@@ -1212,6 +1123,9 @@ class ConverterGUI:
     def _conversion_finished(self):
         """Called when conversion thread finishes."""
         self.is_converting = False
+        if self.pipeline.progress.cancelled:
+            self.phase_label.configure(text="Cancelled")
+            self.status_label.configure(text="")
         self.convert_btn.configure(state=tk.NORMAL)
         self.cancel_btn.configure(state=tk.DISABLED)
 
@@ -1224,7 +1138,7 @@ class ConverterGUI:
 
     def _on_frame_converted_threadsafe(self, idx, total, tiles, tilemap, palette, source_path):
         # Only update preview every 10th frame to avoid UI lag
-        if idx % 10 == 0 or idx == total:
+        if idx == 1 or idx % 10 == 0 or idx == total:
             self.root.after(0, self._on_frame_converted, idx, total, tiles, tilemap, palette, source_path)
 
     def _on_complete_threadsafe(self, output_path):
@@ -1246,18 +1160,13 @@ class ConverterGUI:
     def _on_frame_converted(self, idx, total, tiles, tilemap, palette, source_path):
         """Update both preview panels with the latest converted frame."""
         try:
-            from PIL import Image
-
-            # Update source frame preview
-            if source_path and os.path.isfile(source_path):
-                src_img = Image.open(source_path)
-                self._display_on_canvas(self.src_canvas, src_img, 'src_photo')
-
-            # Update SNES reconstruction preview
-            pil_img = reconstruct_to_pil(tiles, tilemap, palette, 256, 160)
+            pil_img = reconstruct_to_pil(tiles, tilemap, palette)
             self._display_on_canvas(self.snes_canvas, pil_img, 'snes_photo')
-        except Exception:
-            pass  # Preview is best-effort
+            if source_path and os.path.isfile(source_path):
+                with Image.open(source_path) as source:
+                    self._display_on_canvas(self.src_canvas, source, 'src_photo')
+        except Exception as exc:
+            self._log(f"Could not display frame {idx}. {exc}")
 
     def _on_complete(self, output_path):
         size_mb = os.path.getsize(output_path) / 1024 / 1024 if os.path.exists(output_path) else 0

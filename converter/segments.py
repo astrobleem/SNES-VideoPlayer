@@ -8,8 +8,16 @@ split/delete operations for the GUI, and JSON serialization for the CLI.
 """
 
 import json
-from dataclasses import dataclass, field, asdict
+import math
+from dataclasses import dataclass, replace, asdict
 from typing import List, Optional
+
+if __package__:
+    from .tile_convert import (DEFAULT_DITHER, DEFAULT_ENGINE, DEFAULT_PALETTE_METHOD,
+                               MAX_PALETTES, MAX_TILES)
+else:
+    from tile_convert import (DEFAULT_DITHER, DEFAULT_ENGINE, DEFAULT_PALETTE_METHOD,
+                              MAX_PALETTES, MAX_TILES)
 
 
 @dataclass
@@ -19,10 +27,11 @@ class Segment:
     end_time: float         # seconds, exclusive
     dither_method: str      # 'none', 'floyd-steinberg', 'ordered'
     engine: str             # 'builtin', 'superfamiconv'
-    num_palettes: int       # 1 or 2
-    max_tiles: int          # 1-384
+    num_palettes: int
+    max_tiles: int
     grayscale: bool = False
     shared_palette: bool = False
+    palette_method: str = DEFAULT_PALETTE_METHOD
 
 
 class SegmentList:
@@ -37,10 +46,11 @@ class SegmentList:
             self.segments = []
 
     @classmethod
-    def create_default(cls, duration: float, dither_method: str = 'floyd-steinberg',
-                       engine: str = 'builtin', num_palettes: int = 2,
-                       max_tiles: int = 384, grayscale: bool = False,
-                       shared_palette: bool = False) -> 'SegmentList':
+    def create_default(cls, duration: float, dither_method: str = DEFAULT_DITHER,
+                       engine: str = DEFAULT_ENGINE, num_palettes: int = MAX_PALETTES,
+                       max_tiles: int = MAX_TILES, grayscale: bool = False,
+                       shared_palette: bool = False,
+                       palette_method: str = DEFAULT_PALETTE_METHOD) -> 'SegmentList':
         """Create a SegmentList with one segment covering the full duration."""
         seg = Segment(
             start_time=0.0,
@@ -51,6 +61,7 @@ class SegmentList:
             max_tiles=max_tiles,
             grayscale=grayscale,
             shared_palette=shared_palette,
+            palette_method=palette_method,
         )
         return cls([seg])
 
@@ -92,6 +103,8 @@ class SegmentList:
         Returns the index of the new (right) segment, or None if the split
         would create a segment shorter than MIN_SEGMENT_DURATION.
         """
+        if not self.segments:
+            return None
         idx = self.segment_index_for_time(t)
         seg = self.segments[idx]
 
@@ -101,30 +114,7 @@ class SegmentList:
         if left_dur < self.MIN_SEGMENT_DURATION or right_dur < self.MIN_SEGMENT_DURATION:
             return None
 
-        # Create two segments with the same settings
-        left = Segment(
-            start_time=seg.start_time,
-            end_time=t,
-            dither_method=seg.dither_method,
-            engine=seg.engine,
-            num_palettes=seg.num_palettes,
-            max_tiles=seg.max_tiles,
-            grayscale=seg.grayscale,
-            shared_palette=seg.shared_palette,
-        )
-        right = Segment(
-            start_time=t,
-            end_time=seg.end_time,
-            dither_method=seg.dither_method,
-            engine=seg.engine,
-            num_palettes=seg.num_palettes,
-            max_tiles=seg.max_tiles,
-            grayscale=seg.grayscale,
-            shared_palette=seg.shared_palette,
-        )
-
-        self.segments[idx] = left
-        self.segments.insert(idx + 1, right)
+        self.segments[idx:idx + 1] = [replace(seg, end_time=t), replace(seg, start_time=t)]
         return idx + 1
 
     def delete_segment(self, idx: int) -> bool:
@@ -160,13 +150,7 @@ class SegmentList:
         self.segments = [s for s in self.segments if s.start_time < new_duration]
 
         if not self.segments:
-            # All segments were beyond new duration — shouldn't happen,
-            # but create a default one
-            self.segments = [Segment(
-                start_time=0.0, end_time=new_duration,
-                dither_method='floyd-steinberg', engine='builtin',
-                num_palettes=2, max_tiles=384,
-            )]
+            self.segments = self.create_default(new_duration).segments
             return
 
         # Clamp the last segment's end_time
@@ -180,16 +164,40 @@ class SegmentList:
     def from_json(cls, json_str: str) -> 'SegmentList':
         """Deserialize from JSON string."""
         data = json.loads(json_str)
-        for d in data:
-            d.setdefault('grayscale', False)
-            d.setdefault('shared_palette', False)
-        segments = [Segment(**d) for d in data]
+        if not isinstance(data, list) or not data:
+            raise ValueError("Expected a nonempty list of segments")
+        segments = []
+        for i, entry in enumerate(data, 1):
+            if not isinstance(entry, dict):
+                raise ValueError(f"Segment {i} must be a JSON object")
+            # Older files used K-means exclusively. Keep the original choice.
+            entry.setdefault('palette_method', 'kmeans')
+            try:
+                seg = Segment(**entry)
+            except TypeError as exc:
+                raise ValueError(f"Invalid segment {i}. {exc}") from exc
+            if (not all(type(t) in (int, float) and math.isfinite(t)
+                        for t in (seg.start_time, seg.end_time))
+                    or seg.start_time < 0 or seg.end_time <= seg.start_time
+                    or (segments and segments[-1].end_time != seg.start_time)):
+                raise ValueError(f"Segment {i} must have contiguous, increasing timestamps")
+            if type(seg.num_palettes) is not int or not 1 <= seg.num_palettes <= MAX_PALETTES:
+                raise ValueError(f"Segment {i} needs 1 to {MAX_PALETTES} palettes")
+            if type(seg.max_tiles) is not int or not 1 <= seg.max_tiles <= MAX_TILES:
+                raise ValueError(f"Segment {i} needs 1 to {MAX_TILES} tiles")
+            if (seg.palette_method not in ('tileaware', 'kmeans')
+                    or seg.dither_method not in ('none', 'ordered', 'floyd-steinberg')
+                    or seg.engine not in ('builtin', 'superfamiconv')
+                    or not isinstance(seg.grayscale, bool)
+                    or not isinstance(seg.shared_palette, bool)):
+                raise ValueError(f"Segment {i} has invalid quality settings")
+            segments.append(seg)
         return cls(segments)
 
     @classmethod
     def from_json_file(cls, path: str) -> 'SegmentList':
         """Load from a JSON file."""
-        with open(path, 'r') as f:
+        with open(path, 'r', encoding='utf-8-sig') as f:
             return cls.from_json(f.read())
 
     def __len__(self):

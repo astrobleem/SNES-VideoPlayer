@@ -15,12 +15,13 @@ Usage:
   # CLI with options
   python videoplayer_converter.py --cli -i video.mp4 -o output.msu \\
       --workers 8 --deinterlace --start 10.5 --duration 30 \\
-      --title "MY VIDEO" --fps 24
+      --palette-method tileaware --num-palettes 8
 """
 
+import argparse
+import math
 import os
 import sys
-import argparse
 
 # Ensure converter package is importable
 CONVERTER_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -28,10 +29,21 @@ if CONVERTER_DIR not in sys.path:
     sys.path.insert(0, CONVERTER_DIR)
 
 
+from msu_package import MSU_TITLE, FPS
+from tile_convert import (DEFAULT_DITHER, DEFAULT_ENGINE, DEFAULT_PALETTE_METHOD,
+                          MAX_TILES, MAX_PALETTES)
+
+
+def _tile_count(value):
+    count = int(value)
+    if not 1 <= count <= MAX_TILES:
+        raise argparse.ArgumentTypeError(f"expected 1 to {MAX_TILES} tiles")
+    return count
+
+
 def run_cli(args):
     """Run conversion in CLI mode."""
     from pipeline import run_pipeline
-    from msu_package import MSU_TITLE
 
     # Download from URL if provided
     if args.url:
@@ -54,12 +66,6 @@ def run_cli(args):
             print(f"\nDownload failed: {e}")
             sys.exit(1)
 
-    if not args.input:
-        print("Error: --input (-i) or --url is required in CLI mode")
-        sys.exit(1)
-    if not args.output:
-        print("Error: --output (-o) is required in CLI mode")
-        sys.exit(1)
     if not os.path.isfile(args.input):
         print(f"Error: Input file not found: {args.input}")
         sys.exit(1)
@@ -74,25 +80,6 @@ def run_cli(args):
         except Exception as e:
             print(f"Error loading segments file: {e}")
             sys.exit(1)
-    elif args.grayscale or args.shared_palette:
-        # Create a default segment list with the flags so the pipeline picks them up
-        from segments import SegmentList
-        from frame_extract import get_video_info, find_ffmpeg
-        ffmpeg = args.ffmpeg or find_ffmpeg()
-        info = get_video_info(args.input, ffmpeg)
-        vid_duration = info['duration'] if info else 60.0
-        segments = SegmentList.create_default(
-            vid_duration,
-            dither_method=args.dither,
-            engine=args.engine,
-            num_palettes=args.num_palettes,
-            max_tiles=max(1, min(384, args.max_tiles)),
-            grayscale=args.grayscale,
-            shared_palette=args.shared_palette,
-        )
-
-    title = args.title or MSU_TITLE.strip()
-    title = "%-21.21s" % title
 
     def on_progress(phase_progress, overall_progress, message):
         pct = int(overall_progress * 100)
@@ -108,25 +95,23 @@ def run_cli(args):
         print()
         print(f"Error: {message}")
 
-    # Clamp max-tiles to valid range
-    max_tiles = max(1, min(384, args.max_tiles))
-
     print("SNES Video Player Converter")
     print(f"  Input:  {args.input}")
     print(f"  Output: {args.output}")
     print(f"  Workers: {args.workers}")
-    print(f"  FPS: {args.fps}")
-    print(f"  Dither: {args.dither}")
-    print(f"  Max tiles: {max_tiles}")
-    print(f"  Palettes: {args.num_palettes}")
-    print(f"  Engine: {args.engine}")
+    print("  Frame rate: 24000/1001 fps")
+    if not segments:
+        print(f"  Dither: {args.dither}")
+        print(f"  Max tiles: {args.max_tiles}")
+        print(f"  Palettes: {args.num_palettes} ({args.palette_method})")
+        print(f"  Engine: {args.engine}")
     if args.scale_mode != 'stretch':
         print(f"  Scale mode: {args.scale_mode}")
     if args.aspect_ratio:
         print(f"  Aspect ratio: {args.aspect_ratio}")
-    if args.grayscale:
+    if not segments and args.grayscale:
         print("  Grayscale: enabled")
-    if args.shared_palette:
+    if not segments and args.shared_palette:
         print("  Shared palette: enabled")
     if args.deinterlace:
         print("  Deinterlace: enabled")
@@ -140,13 +125,16 @@ def run_cli(args):
         args.input, args.output,
         workers=args.workers,
         ffmpeg=args.ffmpeg,
-        title=title,
+        title=MSU_TITLE,
         fps=args.fps,
         deinterlace=args.deinterlace,
         start_time=args.start,
         duration=args.duration,
         num_palettes=args.num_palettes,
-        max_tiles=max_tiles,
+        max_tiles=args.max_tiles,
+        palette_method=args.palette_method,
+        grayscale=args.grayscale,
+        shared_palette=args.shared_palette,
         dither_method=args.dither,
         engine=args.engine,
         segments=segments,
@@ -192,30 +180,32 @@ Examples:
                         help='Number of parallel conversion workers (default: 4)')
     parser.add_argument('--ffmpeg', type=str, default=None,
                         help='Path to ffmpeg executable (default: auto-detect)')
-    parser.add_argument('--title', type=str, default=None,
-                        help='MSU-1 title string (max 21 chars, default: "SNES VIDEO PLAYER")')
-    parser.add_argument('--fps', type=int, default=24,
-                        help='Playback frame rate (default: 24)')
+    parser.add_argument('--title', type=str.strip, choices=[MSU_TITLE.strip()],
+                        help='MSU-1 title required by the supplied ROM')
+    parser.add_argument('--fps', type=int, default=FPS, choices=[FPS],
+                        help='ROM header rate (actual video rate is 24000/1001 fps)')
     parser.add_argument('--deinterlace', action='store_true',
                         help='Apply yadif deinterlace filter')
     parser.add_argument('--start', type=float, default=None,
                         help='Start time in seconds')
     parser.add_argument('--duration', type=float, default=None,
                         help='Duration in seconds')
-    parser.add_argument('--dither', type=str, default='floyd-steinberg',
+    parser.add_argument('--dither', default=DEFAULT_DITHER,
                         choices=['none', 'floyd-steinberg', 'ordered'],
-                        help='Dithering method (default: floyd-steinberg)')
-    parser.add_argument('--max-tiles', type=int, default=384,
-                        help='Maximum unique tiles per frame, 1-384 (default: 384)')
-    parser.add_argument('--num-palettes', type=int, default=2,
-                        choices=[1, 2],
-                        help='Number of sub-palettes per frame (default: 2)')
-    parser.add_argument('--engine', type=str, default='builtin',
+                        help='Dithering method (default: %(default)s)')
+    parser.add_argument('--max-tiles', type=_tile_count, default=MAX_TILES,
+                        help=f'Maximum unique tiles per frame, 1-{MAX_TILES} (default: %(default)s)')
+    parser.add_argument('--num-palettes', type=int, default=MAX_PALETTES,
+                        choices=range(1, MAX_PALETTES + 1),
+                        help='Number of sub-palettes per frame (default: %(default)s)')
+    parser.add_argument('--palette-method', default=DEFAULT_PALETTE_METHOD,
+                        choices=['tileaware', 'kmeans'],
+                        help='Built-in palette selection method (default: %(default)s)')
+    parser.add_argument('--engine', default=DEFAULT_ENGINE,
                         choices=['builtin', 'superfamiconv'],
-                        help='Tile conversion engine (default: builtin)')
+                        help='Tile conversion engine (default: %(default)s)')
     parser.add_argument('--segments-file', type=str, default=None,
-                        help='JSON file with per-segment quality settings '
-                             '(overrides --dither/--max-tiles/--num-palettes/--engine)')
+                        help='JSON file overriding all per-segment quality options')
     # Scale mode controls how source video is fitted to 256x160.
     # Critical for non-standard aspect ratios (portrait, ultra-wide, 4:3).
     # Default is 'stretch' for backward compatibility.
@@ -238,14 +228,20 @@ Examples:
 
     args = parser.parse_args()
 
-    if args.cli:
+    if args.cli or args.input or args.url or args.output:
+        if not (args.input or args.url) or not args.output:
+            parser.error("specify --input or --url together with --output")
+        if args.input and args.url:
+            parser.error("choose either --input or --url")
+        if args.workers < 1:
+            parser.error("--workers must be positive")
+        if args.start is not None and (not math.isfinite(args.start) or args.start < 0):
+            parser.error("--start must be a nonnegative number of seconds")
+        if args.duration is not None and (not math.isfinite(args.duration) or args.duration <= 0):
+            parser.error("--duration must be a positive number of seconds")
         run_cli(args)
     else:
-        # If input/output provided without --cli, still use CLI mode
-        if (args.input or args.url) and args.output:
-            run_cli(args)
-        else:
-            run_gui_mode()
+        run_gui_mode()
 
 
 if __name__ == '__main__':
