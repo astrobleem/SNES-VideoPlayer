@@ -23,7 +23,7 @@ Power on → Initialize SPC700 audio engine → Upload samples
     → Display "PRESS START" with controls → Play technique sound
     → Wait for START button
     → Fade to black → Start MSU-1 video (chapter 0)
-    → Stream tiles/palettes/tilemaps from .msu file at 24fps
+    → Stream tiles/palettes/tilemaps at the selected 1–24 FPS
     → Play synchronized PCM audio
     → START: pause/resume video and audio
     → Video ends → Fade to black → Auto-loop video
@@ -36,9 +36,9 @@ The ROM runs in Mode 1 (4BPP) at 256x160, letterboxed with 32px black borders on
 ```
 Input video
     │
-    ├─→ ffmpeg extracts 256x160 PNG frames at 24fps (stretch/fit/crop)
+    ├─→ ffmpeg extracts 256x160 PNG frames at the selected FPS (stretch/fit/crop)
     │
-    ├─→ ffmpeg extracts audio → 44100Hz stereo 16-bit PCM
+    ├─→ ffmpeg extracts audio from the same selected time range → 44100Hz stereo PCM
     │
     ├─→ Each frame is converted to SNES tile data:
     │     1. Parse 8x8 tiles from the 256x160 image
@@ -82,7 +82,7 @@ pip install numpy Pillow yt-dlp
 python videoplayer_converter.py
 ```
 
-Browse for a local video or paste a YouTube URL and click Download. Use the scrubber to preview any frame, adjust quality settings (dithering, max tiles, palettes, scale mode), then click Convert.
+Browse for a local video or paste a YouTube URL and click Download. Use the scrubber to preview any frame, adjust quality settings (dithering, max tiles, palettes, scale mode), choose a whole-number FPS from 1 to 24 (default 24), then click Convert. The player schedules the selected rate for the SNES region (NTSC or PAL), rather than forcing 24 FPS.
 
 #### Scale Mode
 
@@ -161,11 +161,11 @@ Segments must be contiguous (each segment's `start_time` equals the previous seg
 
 ### Output Files
 
-The converter produces a `.msu` file and a `.pcm` file. Copy the pre-built ROM alongside them:
+The converter creates a ready-to-play ZIP containing the matching pre-built ROM, `.msu` video file and `.pcm` audio file. Use `SNESVideoPlayer.msu` as the output filename, then extract the ZIP with its files together. If you copy the individual files instead, use the ROM from the same revision of the converter:
 
 ```
 your_output_folder/
-├── SNESVideoPlayer.sfc    ← copy from prebuilt/
+├── SNESVideoPlayer.sfc    ← paired ROM from converter ZIP or prebuilt/
 ├── SNESVideoPlayer.msu    ← converter output (video data)
 └── SNESVideoPlayer-0.pcm  ← converter output (audio data)
 ```
@@ -173,6 +173,8 @@ your_output_folder/
 All three files must share the same base name and live in the same directory. The ROM's internal title (`SNES VIDEO PLAYER    `) must match the `.msu` file header — the converter handles this automatically.
 
 Load `SNESVideoPlayer.sfc` in your emulator or copy all files to your SD2SNES / FXPAK Pro SD card.
+
+For videos converted with the older fixed-rate converter, reconvert the original video with the updated converter and use its matching ROM. The updated ROM can still read legacy packages, but they retain their original fixed-rate timing; simply replacing the ROM does not correct already converted media.
 
 ### FXPAK Push Tool
 
@@ -201,7 +203,7 @@ python tools/fxpak_push.py --no-boot                # upload only
 | `-o`, `--output` | — | Output .msu file path |
 | `-w`, `--workers` | 4 | Parallel tile conversion workers |
 | `--ffmpeg` | auto | Path to ffmpeg if not in PATH |
-| `--fps` | 24 | Playback frame rate |
+| `--fps` | 24 | Playback frame rate, whole number 1–24 |
 | `--deinterlace` | off | Apply yadif deinterlace filter |
 | `--start` | — | Start time in seconds |
 | `--duration` | — | Duration in seconds |
@@ -224,7 +226,7 @@ python tools/fxpak_push.py --no-boot                # upload only
 - **Color depth**: 4BPP (16 colors per tile, from 2 sub-palettes of 16 colors each = 32 max)
 - **VRAM tile buffer**: $3000 bytes = 384 unique tiles per frame
 - **Palette format**: BGR555 (5 bits per channel, 2 bytes per color)
-- **Frame rate**: ~24fps (MSU-1 data stream rate)
+- **Frame rate**: selected 1–24 FPS (default 24), scheduled for NTSC or PAL
 - **Audio**: 44100Hz stereo 16-bit signed little-endian PCM
 
 Each 256x160 frame has 640 tiles (32x20). Since VRAM only holds 384, the converter merges the most similar tiles using greedy L2 distance in RGB space until under the limit. This is lossy — fine detail may be reduced, but the dithering and palette optimization produce surprisingly good results for 32-color video.
@@ -232,13 +234,13 @@ Each 256x160 frame has 640 tiles (32x20). Since VRAM only holds 384, the convert
 ### MSU-1 Data Format
 
 The `.msu` file is a binary blob containing:
-- 32-byte header: magic, title (`SNES VIDEO PLAYER    `), color depth, FPS, chapter count
+- 32-byte header: magic, title (`SNES VIDEO PLAYER    `), color depth, FPS, chapter count, timing version (0 for legacy fixed-rate timing; 1 for selected integer FPS)
 - Chapter pointer table (4 bytes per chapter, little-endian)
 - Per-chapter: frame pointer table → per-frame packed tile/tilemap/palette data
 
 The `.pcm` file contains:
 - 8-byte header: `MSU1` magic + 4-byte loop point (set to 0 for no loop)
-- Raw 44100Hz stereo 16-bit signed little-endian PCM samples
+- Raw 44100Hz stereo 16-bit signed little-endian PCM samples. Audio trimming uses the same start time as the video, with sample boundaries calculated from the frame count and FPS.
 
 ### ROM Architecture
 
