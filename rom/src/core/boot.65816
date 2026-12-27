@@ -151,8 +151,8 @@ IrqHookUp:
   .db 2	;country
   .db $33	;licenseecode
   .db 2	;version
-  .dw $F9D8
-  .dw $0627
+  .dw $FFFF  ; checksum complement, set after linking
+  .dw $0000  ; checksum, set after linking
 .ends
 
 

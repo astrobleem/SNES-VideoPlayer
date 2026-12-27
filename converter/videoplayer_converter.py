@@ -80,7 +80,7 @@ def run_cli(args):
         from frame_extract import get_video_info, find_ffmpeg
         ffmpeg = args.ffmpeg or find_ffmpeg()
         info = get_video_info(args.input, ffmpeg)
-        vid_duration = info['duration'] if info else 60.0
+        vid_duration = info['duration_s'] if info else 60.0
         segments = SegmentList.create_default(
             vid_duration,
             dither_method=args.dither,
@@ -194,8 +194,8 @@ Examples:
                         help='Path to ffmpeg executable (default: auto-detect)')
     parser.add_argument('--title', type=str, default=None,
                         help='MSU-1 title string (max 21 chars, default: "SNES VIDEO PLAYER")')
-    parser.add_argument('--fps', type=int, default=24,
-                        help='Playback frame rate (default: 24)')
+    parser.add_argument('--fps', type=int, default=24, choices=range(1, 25),
+                        help='Playback frame rate: 1–24 FPS (default: 24)')
     parser.add_argument('--deinterlace', action='store_true',
                         help='Apply yadif deinterlace filter')
     parser.add_argument('--start', type=float, default=None,

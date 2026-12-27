@@ -93,6 +93,7 @@ TextstringLUT:
     PTRLONG TextstringLUT T_EXCP_E_BadIrqCallback
     PTRLONG TextstringLUT T_EXCP_E_SramBad
     PTRLONG TextstringLUT T_pressStart
+    PTRLONG TextstringLUT T_EXCP_E_Msu1TimingUnsupported
 	PTRLONG TextstringLUT T_max
 
 .ends

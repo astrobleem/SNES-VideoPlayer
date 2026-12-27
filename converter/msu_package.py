@@ -12,7 +12,7 @@ Binary format:
     +0x1B: Color depth code (5 = 4BPP)
     +0x1C: FPS (1 byte)
     +0x1D: Chapter count (2 bytes LE)
-    +0x1F: Padding to 0x20
+    +0x1F: Timing version (0 = legacy fixed rate; 1 = integer FPS)
 
   Chapter pointer table:
     N x 4-byte LE pointers to chapter data
@@ -33,6 +33,7 @@ Binary format:
 import os
 import struct
 import logging
+from timing import FRAME_TAIL, MAX_CHAPTER_FRAMES, validate_fps, TIMING_VERSION
 
 logging.basicConfig(level=logging.INFO, format='%(message)s')
 
@@ -82,7 +83,7 @@ def write_pointer(f, pointer):
     f.write(struct.pack('<I', pointer))
 
 
-def package_msu(outfile, chapters, title=MSU_TITLE, fps=FPS, bpp=BPP):
+def package_msu(outfile, chapters, title=MSU_TITLE, fps=FPS, bpp=BPP, timing_version=0):
     """Package chapters into an MSU-1 .msu file.
 
     Args:
@@ -92,6 +93,12 @@ def package_msu(outfile, chapters, title=MSU_TITLE, fps=FPS, bpp=BPP):
         fps: Playback frame rate
         bpp: Bits per pixel (2, 4, or 8)
     """
+    if timing_version not in (0, TIMING_VERSION):
+        raise ValueError("Unsupported video timing version.")
+    if timing_version == TIMING_VERSION:
+        fps = validate_fps(fps)
+    if any(len(ch.frames) > MAX_CHAPTER_FRAMES for ch in chapters):
+        raise ValueError("Chapter exceeds the player frame limit.")
     if bpp == 2:
         color_depth = 4
     elif bpp == 4:
@@ -120,9 +127,7 @@ def package_msu(outfile, chapters, title=MSU_TITLE, fps=FPS, bpp=BPP):
         f.write(bytes((fps,)))
         # Chapter count as 2 bytes LE
         f.write(struct.pack('<H', total_chapters))
-        # Pad to HEADER_SIZE
-        while f.tell() < HEADER_SIZE:
-            f.write(b'\x00')
+        f.write(bytes((timing_version,)))
 
         # --- Compute offsets ---
         scene_pointer_offset = HEADER_SIZE
@@ -200,7 +205,7 @@ def package_msu(outfile, chapters, title=MSU_TITLE, fps=FPS, bpp=BPP):
 
 
 def package_single_chapter(outfile, frame_data_list, audio_data=b'',
-                           title=MSU_TITLE, fps=FPS, chapter_id=0):
+                           title=MSU_TITLE, fps=FPS, chapter_id=0, timing_version=0):
     """Convenience function: package a single chapter from a list of (tiles, tilemap, palette) tuples.
 
     Args:
@@ -217,10 +222,9 @@ def package_single_chapter(outfile, frame_data_list, audio_data=b'',
 
     # Duplicate last frame twice (matches msu1blockwriter.py behavior)
     if ch.frames:
-        ch.frames.append(ch.frames[-1])
-        ch.frames.append(ch.frames[-1])
+        ch.frames.extend([ch.frames[-1]] * FRAME_TAIL)
 
     if audio_data:
         ch.set_audio(audio_data)
 
-    return package_msu(outfile, [ch], title=title, fps=fps)
+    return package_msu(outfile, [ch], title=title, fps=fps, timing_version=timing_version)

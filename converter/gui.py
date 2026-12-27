@@ -13,6 +13,8 @@ Provides a graphical interface for video-to-MSU-1 conversion with:
 import os
 import sys
 import threading
+import time
+from timing import MIN_FPS, MAX_FPS, validate_fps
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
 import logging
@@ -216,7 +218,7 @@ class ConverterGUI:
 
         ttk.Label(settings_frame, text="FPS:").grid(row=1, column=4, sticky=tk.W, padx=5)
         self.fps_var = tk.IntVar(value=24)
-        ttk.Spinbox(settings_frame, from_=1, to=60,
+        ttk.Spinbox(settings_frame, from_=MIN_FPS, to=MAX_FPS,
                      textvariable=self.fps_var, width=5).grid(
             row=1, column=5, sticky=tk.W, padx=5)
 
@@ -740,7 +742,11 @@ class ConverterGUI:
         workers = self.workers_var.get()
         video_path = self._video_path
         ffmpeg = find_ffmpeg()
-        fps = self.fps_var.get()
+        try:
+            fps = validate_fps(self.fps_var.get())
+        except (ValueError, tk.TclError):
+            messagebox.showerror("Error", f"FPS must be a whole number from {MIN_FPS} to {MAX_FPS}.")
+            return
         segment_list = self._segment_list  # capture for thread
         # Capture scale settings for the render thread — these are global
         # pipeline settings that affect how ffmpeg extracts frames
@@ -769,7 +775,7 @@ class ConverterGUI:
                                 {'text': 'Extracting clip frames...'})
                 extract_frames(video_path, tmp, ffmpeg=ffmpeg,
                                start_time=seek, duration=clip_dur,
-                               scale_mode=scale_mode, aspect_ratio=aspect_ratio)
+                               scale_mode=scale_mode, aspect_ratio=aspect_ratio, fps=fps)
                 if cancel.is_set():
                     return
 
@@ -828,7 +834,7 @@ class ConverterGUI:
                 # Filter out any None entries
                 frames = [r for r in results if r is not None]
                 if frames:
-                    self.root.after(0, self._clip_play, frames)
+                    self.root.after(0, self._clip_play, frames, fps)
 
             except Exception as e:
                 self.root.after(0, self._log,
@@ -857,10 +863,12 @@ class ConverterGUI:
             self.progress_var.set(0.0)
             self.status_label.configure(text="")
 
-    def _clip_play(self, frames):
+    def _clip_play(self, frames, fps):
         """Start animation playback of rendered clip frames."""
         self._clip_frames = frames
         self._clip_frame_idx = 0
+        self._clip_fps = fps
+        self._clip_next_time = time.monotonic()
         self._clip_playing = True
         self._clip_cancel = None
         self.phase_label.configure(text="Playing preview clip")
@@ -880,8 +888,9 @@ class ConverterGUI:
 
         self._clip_frame_idx = (idx + 1) % len(self._clip_frames)
 
-        # Schedule next frame (~24fps = 42ms)
-        self._clip_timer = self.root.after(42, self._clip_tick)
+        self._clip_next_time += 1 / self._clip_fps
+        delay = max(1, round((self._clip_next_time - time.monotonic()) * 1000))
+        self._clip_timer = self.root.after(delay, self._clip_tick)
 
     def _stop_clip(self):
         """Stop clip rendering or playback."""
@@ -1159,6 +1168,12 @@ class ConverterGUI:
             messagebox.showerror("Error", "Invalid duration (must be a number in seconds).")
             return
 
+        try:
+            fps = validate_fps(self.fps_var.get())
+        except (ValueError, tk.TclError):
+            messagebox.showerror("Error", f"FPS must be a whole number from {MIN_FPS} to {MAX_FPS}.")
+            return
+
         title = MSU_TITLE
 
         self.is_converting = True
@@ -1169,7 +1184,7 @@ class ConverterGUI:
             input_path, output_path,
             workers=self.workers_var.get(),
             title=title,
-            fps=self.fps_var.get(),
+            fps=fps,
             num_palettes=int(self.palettes_var.get()),
             max_tiles=self.max_tiles_var.get(),
             dither_method=self._get_dither_method(),

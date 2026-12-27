@@ -725,6 +725,12 @@ T_pressStart:
     .db "START: PAUSE"
     .db TC_end
 
+T_EXCP_E_Msu1TimingUnsupported:
+    .db TC_pos
+    .dw $102
+    .db "Unsupported video timing.",TC_brk
+    .db "Use the matching converter.",TC_end
+
 ;used to check maximum valid string id
 T_max:
 	.db "Max string id.",TC_end

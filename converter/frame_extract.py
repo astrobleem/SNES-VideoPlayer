@@ -3,7 +3,7 @@
 frame_extract.py - ffmpeg frame extraction wrapper for SNES-VideoPlayer
 
 Extracts video frames from any video file as 256x160 PNG images at
-24000/1001 fps (~23.976 fps) suitable for MSU-1 playback on SNES.
+the selected integer playback rate suitable for MSU-1 playback on SNES.
 
 Supports optional deinterlacing, custom time ranges, progress callbacks,
 and three video scaling modes (stretch/fit/crop) with optional aspect
@@ -19,8 +19,7 @@ import shutil
 # ---------- Constants ----------
 FRAME_WIDTH = 256
 FRAME_HEIGHT = 160
-TARGET_FPS = "24000/1001"
-TARGET_FPS_FLOAT = 24000.0 / 1001.0  # ~23.976
+from timing import DEFAULT_FPS, validate_fps
 
 
 # --- Scale mode constants ---
@@ -122,7 +121,7 @@ def find_ffmpeg():
     return 'ffmpeg'  # Hope it is in PATH
 
 
-def get_video_info(video_path, ffmpeg='ffmpeg'):
+def get_video_info(video_path, ffmpeg='ffmpeg', fps=DEFAULT_FPS):
     """Get video duration and frame count using ffprobe.
 
     Returns dict with: duration_s, fps, width, height, num_frames (estimated)
@@ -152,6 +151,8 @@ def get_video_info(video_path, ffmpeg='ffmpeg'):
             'width': 0,
             'height': 0,
             'num_frames': 0,
+            'has_audio': any(stream.get('codec_type') == 'audio'
+                             for stream in data.get('streams', [])),
         }
 
         # Get duration from format
@@ -177,7 +178,7 @@ def get_video_info(video_path, ffmpeg='ffmpeg'):
 
                 # Estimate output frames at target FPS
                 if info['duration_s'] > 0:
-                    info['num_frames'] = int(info['duration_s'] * TARGET_FPS_FLOAT)
+                    info['num_frames'] = int(info['duration_s'] * validate_fps(fps))
                 break
 
         return info
@@ -190,7 +191,7 @@ def extract_frames(video_path, output_dir, ffmpeg='ffmpeg',
                    start_time=None, duration=None, deinterlace=False,
                    width=FRAME_WIDTH, height=FRAME_HEIGHT,
                    scale_mode=SCALE_STRETCH, aspect_ratio=None,
-                   progress_callback=None):
+                   progress_callback=None, fps=DEFAULT_FPS):
     """Extract video frames as 256x160 PNG images.
 
     Args:
@@ -205,6 +206,7 @@ def extract_frames(video_path, output_dir, ffmpeg='ffmpeg',
         scale_mode: 'stretch', 'fit', or 'crop'
         aspect_ratio: Optional aspect ratio override (e.g. '16:9')
         progress_callback: Optional callable(current_frame, total_estimated)
+        fps: Integer output frame rate, matching the ROM
 
     Returns:
         frame_count on success, -1 on error
@@ -215,17 +217,18 @@ def extract_frames(video_path, output_dir, ffmpeg='ffmpeg',
     filters = []
     if deinterlace:
         filters.append('yadif')
-    filters.append(f'fps={TARGET_FPS}')
-
-    if start_time is not None and start_time > 0:
+    fps = validate_fps(fps)
+    start_time = start_time or 0
+    if start_time < 0 or (duration is not None and duration <= 0):
+        raise ValueError("Start must be nonnegative and duration must be positive.")
+    # Trim source timestamps before quantizing to the chosen frame grid.
+    # Preserve the common A/V origin rather than shifting to a stream's first frame.
+    if start_time or duration is not None:
+        trim = f'trim=start={start_time:.9f}'
         if duration is not None:
-            filters.append(f'trim=start={start_time:.6f}:duration={duration:.6f}')
-        else:
-            filters.append(f'trim=start={start_time:.6f}')
-        filters.append('setpts=PTS-STARTPTS')
-    elif duration is not None:
-        filters.append(f'trim=duration={duration:.6f}')
-        filters.append('setpts=PTS-STARTPTS')
+            trim += f':duration={duration:.9f}'
+        filters.extend((trim, f'setpts=PTS-{start_time:.9f}/TB'))
+    filters.append(f'fps={fps}:start_time=0:round=near')
 
     # Append scale/fit/crop filters (replaces the old bare 'scale=W:H')
     filters.extend(_build_scale_filter(width, height, scale_mode, aspect_ratio))
@@ -237,6 +240,7 @@ def extract_frames(video_path, output_dir, ffmpeg='ffmpeg',
     cmd = [
         ffmpeg, '-y',
         '-i', video_path,
+        '-map', '0:v:0',
         '-vf', filter_str,
         '-f', 'image2',
         out_pattern

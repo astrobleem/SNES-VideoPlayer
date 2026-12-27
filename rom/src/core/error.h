@@ -79,6 +79,7 @@ E_BadIrq db
 E_NoIrqCallback db
 E_BadIrqCallback db
 E_SramBad db
+E_Msu1TimingUnsupported db
 E_MaxException ds 0
 .ende
 
@@ -213,6 +214,7 @@ ExcFontPal:
         .db T_EXCP_E_NoIrqCallback.PTR
         .db T_EXCP_E_BadIrqCallback.PTR
         .db T_EXCP_E_SramBad.PTR
+        .db T_EXCP_E_Msu1TimingUnsupported.PTR
 
 .ends
 

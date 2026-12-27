@@ -24,6 +24,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from frame_extract import (extract_frames, get_extracted_frames, get_video_info,
                            find_ffmpeg, SCALE_STRETCH)
 from audio_extract import extract_audio_from_video
+from timing import (validate_fps, samples_for_frames, FRAME_TAIL,
+                    MAX_CHAPTER_FRAMES, TIMING_VERSION)
 from tile_convert import (convert_frame, compute_shared_palette,
                           FRAME_WIDTH, FRAME_HEIGHT,
                           MAX_PALETTES, MAX_TILES,
@@ -117,7 +119,7 @@ class ConversionPipeline:
         self.workers = workers
         self.ffmpeg = ffmpeg or find_ffmpeg()
         self.title = title
-        self.fps = fps
+        self.fps = validate_fps(fps)
         self.num_palettes = num_palettes
         self.max_tiles = max_tiles
         self.dither_method = dither_method
@@ -164,10 +166,13 @@ class ConversionPipeline:
                 self.progress.report_error("No frames extracted from video")
                 return False
 
+            if frame_count + FRAME_TAIL > MAX_CHAPTER_FRAMES:
+                raise ValueError("Video exceeds the player frame limit; lower FPS or split it.")
+
             # Phase 2: Extract audio
             if self.progress.cancelled:
                 return False
-            audio_path = self._extract_audio()
+            audio_path = self._extract_audio(frame_count)
 
             # Phase 3: Convert tiles
             if self.progress.cancelled:
@@ -215,7 +220,7 @@ class ConversionPipeline:
         self.progress.set_phase('extract_frames', 'Extracting video frames...')
 
         # Get video info for progress estimation
-        info = get_video_info(self.video_path, self.ffmpeg)
+        info = get_video_info(self.video_path, self.ffmpeg, fps=self.fps)
         estimated_frames = info['num_frames'] if info else 0
 
         frame_count = extract_frames(
@@ -228,6 +233,7 @@ class ConversionPipeline:
             height=FRAME_HEIGHT,
             scale_mode=self.scale_mode,
             aspect_ratio=self.aspect_ratio,
+            fps=self.fps,
         )
 
         weight = self.PHASE_WEIGHTS['extract_frames']
@@ -235,22 +241,26 @@ class ConversionPipeline:
         logger.info("Extracted %d frames", frame_count)
         return frame_count
 
-    def _extract_audio(self):
+    def _extract_audio(self, frame_count):
         """Phase 2: Extract audio."""
         self.progress.set_phase('extract_audio', 'Extracting audio...')
 
         audio_path = os.path.join(self.temp_dir, 'audio.pcm')
 
-        try:
+        info = get_video_info(self.video_path, self.ffmpeg, fps=self.fps)
+        if info is not None and not info['has_audio']:
+            logger.info("Source has no audio track")
+            audio_path = None
+        else:
             extract_audio_from_video(
                 self.video_path, audio_path,
                 ffmpeg=self.ffmpeg,
+                start_time=self.start_time,
                 duration=self.duration,
+                active_samples=samples_for_frames(frame_count, self.fps),
+                total_samples=samples_for_frames(frame_count + FRAME_TAIL, self.fps),
             )
             logger.info("Audio extracted: %s", audio_path)
-        except Exception as e:
-            logger.warning("Audio extraction failed (continuing without audio): %s", e)
-            audio_path = None
 
         weight = self.PHASE_WEIGHTS['extract_frames'] + self.PHASE_WEIGHTS['extract_audio']
         self.progress.update(1.0, weight, "Audio extraction complete")
@@ -378,8 +388,9 @@ class ConversionPipeline:
                     f"Converted {completed}/{total} frames ({failed} failed)"
                 )
 
-        # Filter out None entries (failed frames)
-        frame_data = [fd for fd in frame_data if fd is not None]
+        # Dropping a failed frame shortens the video against its PCM timeline.
+        if failed:
+            raise RuntimeError(f"{failed} of {total} frames failed; no video packaged.")
         logger.info("Converted %d/%d frames (%d failed)", completed, total, failed)
         return frame_data
 
@@ -400,6 +411,7 @@ class ConversionPipeline:
             audio_data=audio_data,
             title=self.title,
             fps=self.fps,
+            timing_version=TIMING_VERSION,
         )
 
         overall = (self.PHASE_WEIGHTS['extract_frames'] +

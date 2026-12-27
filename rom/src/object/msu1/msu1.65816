@@ -47,6 +47,7 @@ _msu1FileOk:
   jsr _getVideoMode
   stz.b this.videoMode
   rol.b this.videoMode
+  jsr _setupFrameCadence
 
   jsr core.nmi.start
 
@@ -134,6 +135,13 @@ _msu1FileOk:
 	rts
 
 + jsr core.nmi.stop
+  sep #$20
+  lda.b this.timingMode
+  beq _legacyFrameCycle
+    jsr _rateFrameCycle
+    jmp _playCycleDone
+_legacyFrameCycle:
+  rep #$31
   lda.b this.frameCycle
   and.w #MSU1_FRAME_CYCLE_COUNT
   asl a
@@ -171,6 +179,103 @@ _playCycleDone:
   jsr _checkTrackEnd
   jsr core.nmi.start
   plp
+  rts
+
+  ; Timing version 1: one phase update per player field, no fixed 24fps LUT.
+  ; Thresholds are rounded physical SNES field rates in millihertz,
+  ; independent of the nominal 60/50 or NTSC film 24000/1001 rates.
+_setupFrameCadence:
+  php
+  sep #$20
+  lda.b this.timingMode
+  beq _legacyCadence
+  cmp #1
+  bne _invalidTiming
+  lda.b this.fps
+  beq _invalidTiming
+  cmp #25
+  bcs _invalidTiming
+  rep #$31
+  and #$00ff
+  tax
+  lda #0
+-
+  clc
+  adc #1000
+  dex
+  bne -
+  sta.b this.frameStep
+  sep #$20
+  lda.b this.videoMode
+  beq _cadenceNTSC
+    rep #$20
+    lda.w #50007
+    bra _setThreshold
+_cadenceNTSC:
+  rep #$20
+  lda.w #60099
+_setThreshold:
+  sta.b this.frameThreshold
+  jsr _resetFramePhase
+  plp
+  rts
+_legacyCadence:
+  rep #$20
+  stz.b this.frameStep
+  stz.b this.frameThreshold
+  stz.b this.framePhase
+  plp
+  rts
+_invalidTiming:
+  jsr core.nmi.start
+  TRIGGER_ERROR E_Msu1TimingUnsupported
+
+_resetFramePhase:
+  php
+  rep #$20
+  lda.b this.frameThreshold
+  sec
+  sbc.b this.frameStep
+  sta.b this.framePhase
+  plp
+  rts
+
+_rateFrameDue:
+  ; The sum can exceed 16 bits on NTSC. In that case carry guarantees
+  ; the threshold was crossed. Subtraction modulo 65536 yields the remainder.
+  rep #$20
+  lda.b this.framePhase
+  clc
+  adc.b this.frameStep
+  bcs _rateDue
+  cmp.b this.frameThreshold
+  bcs _rateDue
+  sta.b this.framePhase
+  clc
+  rts
+_rateDue:
+  sec
+  sbc.b this.frameThreshold
+  sta.b this.framePhase
+  sec
+  rts
+
+_rateFrameCycle:
+  jsr _rateFrameDue
+  bcc _rateIdle
+  sep #$20
+  lda.b this.frameBusy
+  bne _rateComplete
+  lda.b this.videoPlaying
+  beq _rateReturn
+  jmp _uploadFirstChunk
+_rateIdle:
+  sep #$20
+  lda.b this.frameBusy
+  beq _rateReturn
+_rateComplete:
+  jmp _uploadSecondChunk
+_rateReturn:
   rts
 
   METHOD kill
@@ -849,6 +954,7 @@ _startNextVideo:
 
   stz.b this.nextChapterScheduled
   stz.b this.frameCycle
+  jsr _resetFramePhase
   rep #$20
   lda.b this.nextChapter
   sta.b this.currentChapter
@@ -1123,6 +1229,8 @@ _setupVideoConfig:
   sta.b this.chapterCount
   lda.l MSU_DATA
   sta.b this.chapterCount+1
+  lda.l MSU_DATA
+  sta.b this.timingMode
 
   plp
   rts
@@ -1245,7 +1353,19 @@ GLOBAL.checkFrameReached:
   stz.b this.videoPlaying
 
   ;Abort in-flight frame cycle to prevent stale DMA during pause.
-  ;Same defensive pattern as playVideo chapter transition.
+  ;For variable cadence, abandoned uploads must retry the hidden framebuffer.
+  ;Otherwise leave the phase unchanged, preserving idle time over a pause.
+  lda.b this.timingMode
+  beq _pauseResetLegacy
+  lda.b this.frameBusy
+  beq _pauseResetLegacy
+    rep #$20
+    lda.b this.framebuffer.current.pointer
+    eor.w #this.framebuffer.2.obj - this.framebuffer.1.obj
+    sta.b this.framebuffer.current.pointer
+    sep #$20
+    jsr _resetFramePhase
+_pauseResetLegacy:
   stz.b this.frameBusy
   stz.b this.frameCycle
 

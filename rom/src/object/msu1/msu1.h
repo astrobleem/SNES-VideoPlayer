@@ -24,7 +24,7 @@
   BPP db
   FPS db
   CHAPTERCOUNT dw
-  _padding db
+  TIMINGVERSION db
   POINTER ds 4
 .endst
 
@@ -88,6 +88,10 @@
   videoMode db
   videoSkipFrame dw
   audioGraceFrames db
+  timingMode db
+  framePhase dw
+  frameStep dw
+  frameThreshold dw
 .endst
 
 ;zp-vars

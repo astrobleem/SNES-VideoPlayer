@@ -6,6 +6,7 @@ linkdir := $(builddir)/lnk
 
 romext := sfc
 romfile := $(builddir)/SNESVideoPlayer.$(romext)
+PYTHON ?= python3
 
 linker := ./tools/wla-dx-9.5-svn/wlalink/wlalink
 linkflags := -dsr
@@ -77,6 +78,7 @@ builddirs := $(sort $(dir $(objects) $(datafiles) $(spcobjects)) $(linkdir))
 #link 65816 objects
 all: $(linkobjectfile)
 	$(linker) $(linkflags) $(linkobjectfile) $(romfile)
+	$(PYTHON) tools/update_checksum.py $(romfile)
 	$(MD) $(distdir)
 	cp $(romfile) $(distdir)/SNESVideoPlayer.sfc
 

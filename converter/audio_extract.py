@@ -31,7 +31,8 @@ def find_ffmpeg():
 
 def extract_audio(input_path, output_pcm_path, ffmpeg='ffmpeg',
                   start_time=None, duration=None, loop_point=0,
-                  sample_rate=AUDIO_SAMPLE_RATE, channels=AUDIO_CHANNELS):
+                  sample_rate=AUDIO_SAMPLE_RATE, channels=AUDIO_CHANNELS,
+                  active_samples=None, total_samples=None):
     """Extract audio from a video/audio file and convert to MSU-1 PCM format.
 
     Args:
@@ -52,18 +53,33 @@ def extract_audio(input_path, output_pcm_path, ffmpeg='ffmpeg',
 
     cmd = [ffmpeg, '-y']
 
-    # Input seeking (coarse + precise for large files)
-    if start_time is not None and start_time > 0:
-        pre_seek = max(0, start_time - 5)
-        precise_offset = start_time - pre_seek
-        cmd.extend(['-ss', f'{pre_seek:.3f}'])
-        cmd.extend(['-i', input_path])
-        cmd.extend(['-ss', f'{precise_offset:.3f}'])
+    if active_samples is not None:
+        # Use the same origin as video, fill timestamp gaps, and align to the
+        # measured number of frames. The two guard frames get silence.
+        start = start_time or 0
+        if total_samples is None or not 0 <= active_samples <= total_samples:
+            raise ValueError("Invalid audio sample boundaries.")
+        trim = f'atrim=start={start:.9f}'
+        if duration is not None:
+            trim += f':end={start + duration:.9f}'
+        filters = [trim, f'asetpts=PTS-{start:.9f}/TB',
+                   f'aresample={sample_rate}:async=1:first_pts=0',
+                   f'apad=whole_len={active_samples}',
+                   f'atrim=end_sample={active_samples}',
+                   f'apad=whole_len={total_samples}',
+                   f'atrim=end_sample={total_samples}']
+        cmd.extend(['-i', input_path, '-map', '0:a:0', '-af', ','.join(filters)])
     else:
-        cmd.extend(['-i', input_path])
-
-    if duration is not None:
-        cmd.extend(['-t', f'{duration:.3f}'])
+        # Keep the stand-alone audio API behavior.
+        if start_time is not None and start_time > 0:
+            pre_seek = max(0, start_time - 5)
+            precise_offset = start_time - pre_seek
+            cmd.extend(['-ss', f'{pre_seek:.3f}', '-i', input_path,
+                        '-ss', f'{precise_offset:.3f}'])
+        else:
+            cmd.extend(['-i', input_path])
+        if duration is not None:
+            cmd.extend(['-t', f'{duration:.3f}'])
 
     cmd.extend([
         '-vn',                        # No video
@@ -86,12 +102,16 @@ def extract_audio(input_path, output_pcm_path, ffmpeg='ffmpeg',
     try:
         header = MSU1_MAGIC + struct.pack('<I', loop_point)
 
-        with open(raw_path, 'rb') as f:
-            raw_pcm = f.read()
+        if total_samples is not None:
+            expected_bytes = total_samples * channels * 2
+            actual_bytes = os.path.getsize(raw_path)
+            if actual_bytes != expected_bytes:
+                raise RuntimeError(f"Audio length mismatch: {actual_bytes} bytes, "
+                                   f"expected {expected_bytes}.")
 
-        with open(output_pcm_path, 'wb') as f:
+        with open(raw_path, 'rb') as raw, open(output_pcm_path, 'wb') as f:
             f.write(header)
-            f.write(raw_pcm)
+            shutil.copyfileobj(raw, f)
 
         # Clean up raw file
         os.remove(raw_path)
@@ -102,7 +122,8 @@ def extract_audio(input_path, output_pcm_path, ffmpeg='ffmpeg',
 
 
 def extract_audio_from_video(video_path, output_pcm_path, ffmpeg='ffmpeg',
-                             duration=None, loop_point=0):
+                             duration=None, loop_point=0, start_time=None,
+                             active_samples=None, total_samples=None):
     """Convenience: extract full audio from a video file to MSU-1 PCM.
 
     Args:
@@ -117,7 +138,9 @@ def extract_audio_from_video(video_path, output_pcm_path, ffmpeg='ffmpeg',
     """
     return extract_audio(
         video_path, output_pcm_path,
-        ffmpeg=ffmpeg, duration=duration, loop_point=loop_point
+        ffmpeg=ffmpeg, duration=duration, loop_point=loop_point,
+        start_time=start_time, active_samples=active_samples,
+        total_samples=total_samples
     )
 
 
